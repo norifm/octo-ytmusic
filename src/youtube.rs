@@ -1,0 +1,388 @@
+//! YouTube Music through innertube-music, signed out, with its answers kept a while: octo-fiesta asks
+//! the same search three times (songs, albums, artists) and the same album or artist several times.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
+use std::io::{self, Read};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use innertube_music as yt;
+use serde_json::Value;
+
+/// How long an answer is reused.
+const KEEP: Duration = Duration::from_secs(600);
+
+/// Why YouTube gave nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// No such song, album or artist.
+    NotFound(String),
+    /// YouTube will not play it (age-restricted, unavailable here, …).
+    Refused(String),
+    /// YouTube could not be asked, or answered something unexpected.
+    Upstream(String),
+}
+
+impl<E: std::fmt::Display> From<yt::Error<E>> for Failure {
+    fn from(e: yt::Error<E>) -> Failure {
+        match e {
+            yt::Error::Status(404) => Failure::NotFound("YouTube answered 404".into()),
+            yt::Error::Unplayable(reason) => Failure::Refused(reason),
+            yt::Error::Transport(e) => Failure::Upstream(e.to_string()),
+            yt::Error::Status(status) => Failure::Upstream(format!("YouTube answered {status}")),
+            yt::Error::Parse(reason) => Failure::Upstream(format!("unexpected answer: {reason}")),
+            // Account errors; this server never signs in.
+            yt::Error::SignedOut | yt::Error::Refused | yt::Error::Unchanged(_) => Failure::Upstream("YouTube refused a signed-out request".into()),
+        }
+    }
+}
+
+/// The audio octo-fiesta downloads: YouTube's AAC in MP4 (itag 140).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Audio {
+    pub url: String,
+    pub length: u64,
+}
+
+/// The AAC format of a player answer. innertube-music's `player` picks Opus in WebM, which
+/// octo-fiesta's SquidWTF path would save as `.mp3`; the same answer also lists the AAC.
+pub fn aac(answer: &[u8]) -> Option<Audio> {
+    let v: Value = serde_json::from_slice(answer).ok()?;
+    let format = v.pointer("/streamingData/adaptiveFormats")?.as_array()?.iter().find(|f| f.get("itag").and_then(Value::as_u64) == Some(140))?;
+    Some(Audio {
+        url: format.get("url")?.as_str()?.to_string(),
+        length: format.get("contentLength")?.as_str()?.parse().ok()?,
+    })
+}
+
+/// One key's answer and when it came.
+type Entry<V> = Arc<Mutex<Option<(Instant, V)>>>;
+
+/// Answers kept by key until they are [`KEEP`] old.
+struct Kept<K, V>(Mutex<HashMap<K, Entry<V>>>);
+
+impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
+    fn new() -> Self {
+        Kept(Mutex::new(HashMap::new()))
+    }
+
+    /// The kept answer, else `ask`'s. A key is locked while it is asked: octo-fiesta asks for a
+    /// search's songs, albums and artists at once, and they wait for one search instead of making three.
+    fn get_or(&self, key: &K, ask: impl FnOnce() -> Result<V, Failure>) -> Result<V, Failure> {
+        let slot = Arc::clone(self.0.lock().unwrap().entry(key.clone()).or_default());
+        let mut slot = slot.lock().unwrap();
+        if let Some((at, v)) = &*slot {
+            if at.elapsed() < KEEP {
+                return Ok(v.clone());
+            }
+        }
+        let v = ask()?;
+        *slot = Some((Instant::now(), v.clone()));
+        Ok(v)
+    }
+}
+
+pub struct YouTube<H> {
+    http: H,
+    tube: yt::InnerTube,
+    searches: Kept<String, yt::SearchResults>,
+    albums: Kept<String, yt::AlbumPage>,
+    artists: Kept<String, yt::ArtistPage>,
+}
+
+impl<H: yt::Http + Sync> YouTube<H>
+where
+    H::Error: std::fmt::Display,
+{
+    pub fn new(http: H) -> Self {
+        YouTube { http, tube: yt::InnerTube::default(), searches: Kept::new(), albums: Kept::new(), artists: Kept::new() }
+    }
+
+    pub fn search(&self, query: &str) -> Result<yt::SearchResults, Failure> {
+        self.searches.get_or(&query.to_string(), || Ok(run(self.tube.search(&self.http, query))?))
+    }
+
+    pub fn album(&self, id: &str) -> Result<yt::AlbumPage, Failure> {
+        self.albums.get_or(&id.to_string(), || Ok(run(self.tube.album(&self.http, id))?))
+    }
+
+    pub fn artist(&self, id: &str) -> Result<yt::ArtistPage, Failure> {
+        self.artists.get_or(&id.to_string(), || Ok(run(self.tube.artist(&self.http, id))?))
+    }
+
+    /// Song `video` as its radio queue lists it first: there is no call for one song's details.
+    pub fn song(&self, video: &str) -> Result<yt::Song, Failure> {
+        let queue = run(self.tube.radio(&self.http, video))?;
+        queue.into_iter().find(|s| s.video_id == video).ok_or_else(|| Failure::NotFound(format!("no song {video}")))
+    }
+
+    /// Where `video`'s AAC is, asked anew each time: its URL expires.
+    pub fn audio(&self, video: &str) -> Result<Audio, Failure> {
+        let recorder = Recorder { http: &self.http, last: Mutex::new(Vec::new()) };
+        run(self.tube.player(&recorder, video))?;
+        let answer = recorder.last.into_inner().unwrap();
+        aac(&answer).ok_or_else(|| Failure::Refused(format!("no AAC audio for {video}")))
+    }
+
+    /// `audio`'s bytes, asked a part at a time as they are read.
+    pub fn read(&self, audio: Audio) -> Parts<'_, H> {
+        Parts { http: &self.http, audio, next: 0, part: io::Cursor::new(Vec::new()) }
+    }
+}
+
+/// Keeps the body of the last answer it fetched.
+struct Recorder<'a, H> {
+    http: &'a H,
+    last: Mutex<Vec<u8>>,
+}
+
+impl<H: yt::Http + Sync> yt::Http for Recorder<'_, H> {
+    type Error = H::Error;
+
+    fn send(&self, request: yt::Request) -> impl Future<Output = Result<yt::Response, H::Error>> + Send {
+        let sent = self.http.send(request);
+        async move {
+            let answer = sent.await?;
+            *self.last.lock().unwrap() = answer.body.clone();
+            Ok(answer)
+        }
+    }
+}
+
+/// An audio file read in parts of at most [`yt::PART`] bytes, each one ranged request: YouTube sends a
+/// longer range, or an open one, at about the speed it plays.
+pub struct Parts<'a, H> {
+    http: &'a H,
+    audio: Audio,
+    /// The first byte not asked for yet.
+    next: u64,
+    part: io::Cursor<Vec<u8>>,
+}
+
+impl<H: yt::Http> Read for Parts<'_, H>
+where
+    H::Error: std::fmt::Display,
+{
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.part.position() as usize == self.part.get_ref().len() && self.next < self.audio.length {
+            let last = (self.next + yt::PART).min(self.audio.length) - 1;
+            let range = format!("bytes={}-{last}", self.next);
+            let request = yt::Request { url: self.audio.url.clone(), headers: vec![("Range".into(), range)], body: None };
+            let answer = run(self.http.send(request)).map_err(|e| io::Error::other(e.to_string()))?;
+            let wanted = (last + 1 - self.next) as usize;
+            if answer.status != 206 || answer.body.len() != wanted {
+                return Err(io::Error::other(format!("YouTube answered {} with {} of {wanted} bytes", answer.status, answer.body.len())));
+            }
+            self.next = last + 1;
+            self.part = io::Cursor::new(answer.body);
+        }
+        self.part.read(buf)
+    }
+}
+
+/// Wakes the thread that runs a future.
+struct Unpark(std::thread::Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Runs `f` to its end on this thread, sleeping while it waits.
+pub fn run<T>(f: impl Future<Output = T>) -> T {
+    let mut f = std::pin::pin!(f);
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return v;
+        }
+        std::thread::park();
+    }
+}
+
+/// ureq, each request on a thread of its own: innertube-music asks some side by side (an album's
+/// tracks that YouTube lists as videos are each searched), and octo-fiesta gives an instance five
+/// seconds.
+#[derive(Clone)]
+pub struct Wire(ureq::Agent);
+
+impl Wire {
+    pub fn new() -> Self {
+        Wire(ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(30)).build())
+    }
+
+    fn fetch(&self, r: yt::Request) -> Result<yt::Response, String> {
+        let mut call = if r.body.is_some() { self.0.post(&r.url) } else { self.0.get(&r.url) };
+        for (name, value) in &r.headers {
+            call = call.set(name, value);
+        }
+        let answer = match &r.body {
+            Some(body) => call.set("Content-Type", "application/json").send_string(body),
+            None => call.call(),
+        };
+        let answer = match answer {
+            Ok(a) | Err(ureq::Error::Status(_, a)) => a,
+            Err(e) => return Err(e.to_string()),
+        };
+        let status = answer.status();
+        let mut body = Vec::new();
+        answer.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
+        Ok(yt::Response { status, body, set_cookies: Vec::new() })
+    }
+}
+
+/// A request's answer once its thread has it, and who to wake then.
+type Slot = Arc<Mutex<(Option<Result<yt::Response, String>>, Option<Waker>)>>;
+
+impl yt::Http for Wire {
+    type Error = String;
+
+    fn send(&self, r: yt::Request) -> impl Future<Output = Result<yt::Response, String>> + Send {
+        let slot: Slot = Arc::default();
+        let (wire, filled) = (self.clone(), Arc::clone(&slot));
+        std::thread::spawn(move || {
+            let answer = wire.fetch(r);
+            let mut filled = filled.lock().unwrap();
+            filled.0 = Some(answer);
+            if let Some(waker) = filled.1.take() {
+                waker.wake();
+            }
+        });
+        std::future::poll_fn(move |cx| {
+            let mut slot = slot.lock().unwrap();
+            match slot.0.take() {
+                Some(answer) => Poll::Ready(answer),
+                None => {
+                    slot.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Answers each request with the next of `answers` and keeps what was asked; out of answers, a
+    /// transport error.
+    #[derive(Default)]
+    pub struct Fake {
+        answers: Mutex<Vec<yt::Response>>,
+        pub asked: Mutex<Vec<yt::Request>>,
+    }
+
+    impl Fake {
+        pub fn new(answers: Vec<(u16, Vec<u8>)>) -> Fake {
+            let answers = answers.into_iter().rev().map(|(status, body)| yt::Response { status, body, set_cookies: Vec::new() }).collect();
+            Fake { answers: Mutex::new(answers), ..Fake::default() }
+        }
+    }
+
+    impl yt::Http for Fake {
+        type Error = String;
+
+        fn send(&self, request: yt::Request) -> impl Future<Output = Result<yt::Response, String>> + Send {
+            self.asked.lock().unwrap().push(request);
+            std::future::ready(self.answers.lock().unwrap().pop().ok_or_else(|| "no answer left".to_string()))
+        }
+    }
+
+    /// A recorded YouTube answer from innertube-music's fixtures.
+    pub fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/{name}.json", yt::FIXTURES)).unwrap()
+    }
+
+    #[test]
+    fn the_aac_of_a_player_answer() {
+        let audio = aac(&fixture("player")).unwrap();
+        assert!(audio.url.contains("itag=140"), "{}", audio.url);
+        assert!(audio.length > 1_000_000);
+    }
+
+    #[test]
+    fn audio_is_the_aac_of_the_answer_the_crate_found_playable() {
+        let yt = YouTube::new(Fake::new(vec![(200, fixture("player"))]));
+        assert!(yt.audio("x").unwrap().url.contains("itag=140"));
+
+        let yt = YouTube::new(Fake::new(vec![(200, fixture("unplayable"))]));
+        assert_eq!(yt.audio("x"), Err(Failure::Refused("This video is unavailable".into())));
+    }
+
+    #[test]
+    fn a_file_is_read_in_ranged_parts() {
+        let length = yt::PART + 5;
+        let first: Vec<u8> = (0..yt::PART).map(|i| i as u8).collect();
+        let yt = YouTube::new(Fake::new(vec![(206, first.clone()), (206, vec![9; 5])]));
+        let audio = Audio { url: "https://example.org/a".into(), length };
+        let mut all = Vec::new();
+        yt.read(audio).read_to_end(&mut all).unwrap();
+        assert_eq!(all.len() as u64, length);
+        assert_eq!((&all[..first.len()], &all[first.len()..]), (&first[..], &[9u8; 5][..]));
+        let ranges: Vec<String> = yt.http.asked.lock().unwrap().iter().map(|r| r.header("Range").unwrap().to_string()).collect();
+        assert_eq!(ranges, [format!("bytes=0-{}", yt::PART - 1), format!("bytes={}-{}", yt::PART, yt::PART + 4)]);
+    }
+
+    #[test]
+    fn a_short_part_is_an_error() {
+        let yt = YouTube::new(Fake::new(vec![(206, vec![0; 3])]));
+        let audio = Audio { url: "https://example.org/a".into(), length: 10 };
+        assert!(yt.read(audio).read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_search_is_asked_once_for_songs_albums_and_artists() {
+        let answers = ["search_all", "search_songs", "search_albums", "search_artists", "queue"].map(|f| (200, fixture(f)));
+        let yt = YouTube::new(Fake::new(answers.to_vec()));
+        let first = yt.search("daft punk").unwrap();
+        let asked = yt.http.asked.lock().unwrap().len();
+        assert_eq!(yt.search("daft punk").unwrap(), first);
+        assert_eq!(yt.http.asked.lock().unwrap().len(), asked, "the second from what was kept");
+        assert!(!first.songs.is_empty());
+    }
+
+    #[test]
+    fn askers_at_once_wait_for_one_search() {
+        let answers = ["search_all", "search_songs", "search_albums", "search_artists", "queue"].map(|f| (200, fixture(f)));
+        let yt = YouTube::new(Fake::new(answers.to_vec()));
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| yt.search("daft punk").unwrap());
+            }
+        });
+        assert!(yt.http.asked.lock().unwrap().len() <= answers.len(), "one search asked");
+    }
+
+    #[test]
+    fn a_key_being_asked_holds_up_no_other() {
+        use std::sync::mpsc::channel;
+        let kept: Kept<&str, u8> = Kept::new();
+        let ((started, has_started), (release, released), (quick, quick_answer)) = (channel(), channel::<()>(), channel());
+        std::thread::scope(|s| {
+            let kept = &kept;
+            s.spawn(move || {
+                kept.get_or(&"slow", || {
+                    started.send(()).unwrap();
+                    Ok(released.recv().map_or(0, |()| 1))
+                })
+            });
+            has_started.recv().unwrap();
+            s.spawn(move || quick.send(kept.get_or(&"quick", || Ok(2))).unwrap());
+            let answered = quick_answer.recv_timeout(Duration::from_secs(5));
+            release.send(()).unwrap();
+            assert_eq!(answered, Ok(Ok(2)), "answered while the slow key was being asked");
+        });
+        assert_eq!(kept.get_or(&"slow", || Ok(9)), Ok(1), "kept");
+    }
+
+    #[test]
+    fn a_request_on_its_own_thread_wakes_its_runner() {
+        let answer = run(yt::Http::send(&Wire::new(), yt::Request { url: "http://127.0.0.1:9/".into(), ..yt::Request::default() }));
+        assert!(answer.is_err(), "nothing listens on the discard port");
+    }
+}
