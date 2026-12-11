@@ -66,15 +66,6 @@ fn complete(s: &yt::Song) -> bool {
     s.duration > 0 && (s.video || s.album.is_some())
 }
 
-/// `title`'s words, lowercased, each between spaces: one title's words are found in another's whole.
-fn words(title: &str) -> String {
-    let mut out = String::from(" ");
-    for w in title.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
-        out.push_str(&w.to_lowercase());
-        out.push(' ');
-    }
-    out
-}
 
 /// The search `query` stands for: YouTube finds the same whatever its case and spacing.
 fn key(query: &str) -> String {
@@ -171,6 +162,9 @@ pub struct YouTube<H> {
     artists: Kept<String, yt::ArtistPage>,
     playlists: Kept<String, yt::PlaylistPage>,
     playlist_headers: Kept<String, yt::Playlist>,
+    /// By artist id, the artist's own channel ([`yt::link`]); by channel id, its artist.
+    channels: Kept<String, Option<yt::ArtistPage>>,
+    owners: Kept<String, Option<yt::Artist>>,
 }
 
 impl<H: yt::Http + Send + Sync + 'static> YouTube<H>
@@ -179,7 +173,7 @@ where
 {
     pub fn new(http: H) -> Arc<Self> {
         let (searches, firsts) = (Kept::new(), Firsts::default());
-        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, firsts, albums: Kept::new(), artists: Kept::new(), playlists: Kept::new(), playlist_headers: Kept::new() })
+        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, firsts, albums: Kept::new(), artists: Kept::new(), playlists: Kept::new(), playlist_headers: Kept::new(), channels: Kept::new(), owners: Kept::new() })
     }
 
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
@@ -289,20 +283,17 @@ where
         self.artists.get_or(&id.to_string(), || Ok(run(self.tube.artist(&self.http, id))?))
     }
 
-    /// The channel whose videos are `page`'s artist's too: one of the same name (any case) that a
-    /// search of the name finds, among whose videos is one titled with one of the artist's releases.
-    /// A name alone could be anyone's; a channel would have to copy a release's title as well.
-    pub fn channel_of(self: &Arc<Self>, page: &yt::ArtistPage) -> Option<yt::ArtistPage> {
-        let releases: Vec<String> = page.albums.iter().map(|a| words(&a.title)).filter(|t| t.len() >= 6).collect();
-        if releases.is_empty() {
-            return None;
-        }
-        let name = page.artist.name.to_lowercase();
-        let found = self.search_first(&page.artist.name).ok()?;
-        let named = found.artists.iter().filter(|a| a.id != page.artist.id && a.name.to_lowercase() == name);
-        named.take(2).filter_map(|a| self.artist(&a.id).ok()).find(|channel| {
-            channel.albums.is_empty() && channel.top_songs.iter().any(|s| s.album.is_none() && releases.iter().any(|r| words(&s.title).contains(r.as_str())))
-        })
+    /// The own channel of the artist `page` shows, its videos credited to the artist ([`yt::link`]).
+    pub fn channel_of(&self, page: &yt::ArtistPage) -> Option<yt::ArtistPage> {
+        self.channels.get_or(&page.artist.id, || Ok(run(self.tube.channel_of(&self.http, page))?)).ok().flatten()
+    }
+
+    /// The artist whose own channel channel `id` is ([`yt::link`]).
+    pub fn artist_of(&self, id: &str) -> Option<yt::Artist> {
+        self.owners.get_or(&id.to_string(), || {
+            let channel = self.artist(id)?;
+            Ok(run(self.tube.artist_of(&self.http, &channel))?)
+        }).ok().flatten()
     }
 
     /// Playlist `id` (`VL...`) with all its songs.
@@ -737,12 +728,6 @@ pub mod tests {
         assert_eq!(asked(vec![(404, Vec::new()), (200, wide.clone())], listed), (Some(true), vec!["https://i.ytimg.com/vi/abc/hq720.jpg".to_string(), listed.to_string()]));
         let cover = "https://lh3.googleusercontent.com/x=w640-h640-p-l80-rj";
         assert_eq!(asked(vec![(200, wide)], cover).1, [cover]);
-    }
-
-    #[test]
-    fn a_title_is_found_in_another_by_whole_words() {
-        assert!(words("Jutes - Kill or be Killed (MAPHRA Vocal Cover)").contains(&words("Kill or be Killed")));
-        assert!(!words("Doomed (Live)").contains(&words("Doom")));
     }
 
     #[test]

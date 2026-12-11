@@ -7,7 +7,7 @@ description = "YouTube Music behind the API of a SquidWTF Tidal instance, for oc
 
 [dependencies]
 # The crate nori's YouTube Music plugin uses.
-innertube-music = { git = "https://github.com/filipton/innertube-music", rev = "853622998b2d9147719ba9a51143fbbf07141931" }
+innertube-music = { git = "https://github.com/filipton/innertube-music", rev = "c22bd33c6d6a751aa6e57a458bc98047477f9bba" }
 base64 = "0.23"
 # A video's 16:9 still cropped to a square cover.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
@@ -19,4 +19,4 @@ ureq = "3"
 rcgen = { version = "0.14.12", features = ["x509-parser"] }
 
 [dev-dependencies]
-innertube-music = { git = "https://github.com/filipton/innertube-music", rev = "853622998b2d9147719ba9a51143fbbf07141931", features = ["fixtures"] }
+innertube-music = { git = "https://github.com/filipton/innertube-music", rev = "c22bd33c6d6a751aa6e57a458bc98047477f9bba", features = ["fixtures"] }
