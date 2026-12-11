@@ -63,6 +63,20 @@ fn key(query: &str) -> String {
     query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Whether each request to YouTube is logged with its time (`TRACE=1`).
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TRACE").is_ok_and(|v| v == "1"))
+}
+
+/// What a request asks, for the trace: its address without the query, and what it browses or searches.
+fn traced(r: &yt::Request) -> String {
+    let path = r.url.split('?').next().unwrap_or_default();
+    let body: serde_json::Value = r.body.as_deref().and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default();
+    let what = ["browseId", "query", "input", "videoId"].iter().find_map(|k| body[*k].as_str()).unwrap_or_default();
+    format!("{path} {what}")
+}
+
 /// How often kept connections are asked over, to stay open ([`Wire::keep_warm`]).
 const WARM_EVERY: Duration = Duration::from_secs(100);
 
@@ -399,10 +413,21 @@ impl Wire {
     /// `r`'s answer; a request failing at once, on a kept connection the far end closed, is sent once more.
     fn fetch(&self, r: yt::Request) -> Result<yt::Response, String> {
         let started = Instant::now();
-        match self.fetch_once(r.clone()) {
-            Err(_) if started.elapsed() < Duration::from_secs(1) => self.fetch_once(r),
+        let traced = tracing().then(|| traced(&r));
+        let answer = match self.fetch_once(r.clone()) {
+            Err(e) if started.elapsed() < Duration::from_secs(1) => {
+                if let Some(what) = &traced {
+                    eprintln!("trace {what} failed in {} ms ({e}), sent again", started.elapsed().as_millis());
+                }
+                self.fetch_once(r)
+            }
             answer => answer,
+        };
+        if let Some(what) = traced {
+            let outcome = answer.as_ref().map_or_else(|e| e.clone(), |a| format!("{} {} B", a.status, a.body.len()));
+            eprintln!("trace {what} {} ms {outcome}", started.elapsed().as_millis());
         }
+        answer
     }
 
     fn fetch_once(&self, r: yt::Request) -> Result<yt::Response, String> {

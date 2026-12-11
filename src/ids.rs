@@ -32,9 +32,13 @@ impl Kind {
     }
 }
 
+/// Each number given out, by kind, and the YouTube id it stands for.
+type Known = HashMap<(Kind, i64), String>;
+
 pub struct Ids {
     file: PathBuf,
-    known: Mutex<HashMap<(Kind, i64), String>>,
+    /// The numbers known, and the file new ones are added to, held open: a search gives out a hundred.
+    known: Mutex<(Known, Option<File>)>,
 }
 
 impl Ids {
@@ -54,27 +58,33 @@ impl Ids {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(Ids { file, known: Mutex::new(known) })
+        Ok(Ids { file, known: Mutex::new((known, None)) })
     }
 
     /// The number for YouTube id `youtube`, kept on first sight.
     pub fn number(&self, kind: Kind, youtube: &str) -> i64 {
         let number = hash(kind, youtube);
-        let mut known = self.known.lock().unwrap();
+        let mut guard = self.known.lock().unwrap();
+        let (known, file) = &mut *guard;
         if known.contains_key(&(kind, number)) {
             return number;
         }
         known.insert((kind, number), youtube.to_string());
         let line = format!("{}\t{number}\t{youtube}\n", kind.tag());
-        if let Err(e) = OpenOptions::new().create(true).append(true).open(&self.file).and_then(|mut f| f.write_all(line.as_bytes())) {
-            eprintln!("could not keep id {youtube} in {}: {e}", self.file.display());
+        if file.is_none() {
+            *file = OpenOptions::new().create(true).append(true).open(&self.file).map_err(|e| eprintln!("cannot open {}: {e}", self.file.display())).ok();
+        }
+        if let Some(f) = file {
+            if let Err(e) = f.write_all(line.as_bytes()) {
+                eprintln!("could not keep id {youtube} in {}: {e}", self.file.display());
+            }
         }
         number
     }
 
     /// The YouTube id given `number`; None when this server never gave it out.
     pub fn youtube(&self, kind: Kind, number: i64) -> Option<String> {
-        self.known.lock().unwrap().get(&(kind, number)).cloned()
+        self.known.lock().unwrap().0.get(&(kind, number)).cloned()
     }
 }
 
