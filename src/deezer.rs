@@ -35,7 +35,7 @@ pub struct AlbumFacts {
 }
 
 pub struct Deezer<H> {
-    http: H,
+    pub(crate) http: H,
     songs: Kept<String, Option<SongFacts>>,
     albums: Kept<String, Option<AlbumFacts>>,
 }

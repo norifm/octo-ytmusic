@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::covers::{self, Covers};
-use crate::deezer::{better_date, Deezer, SongFacts};
+use crate::deezer::{better_date, AlbumFacts, Deezer, SongFacts};
 use crate::ids::{Ids, Kind};
 use crate::youtube::{Failure, Parts, YouTube};
 
@@ -177,6 +177,28 @@ where
         }
     }
 
+    /// Work done once `path?query` is answered: the albums a search found are looked up on Deezer, so
+    /// opening one (octo-fiesta does for each cover it shows) is answered from what was kept.
+    pub fn after(&self, path: &str, query: &str) {
+        let (Some(Route::SearchAlbums(q)), Some(_)) = (route(path, query), &self.deezer) else { return };
+        let Ok(found) = self.youtube.search(&q) else { return };
+        std::thread::scope(|scope| {
+            for a in found.albums.iter().take(COUNTED) {
+                scope.spawn(|| {
+                    if let Ok(page) = self.youtube.album(&a.id) {
+                        self.album_facts(&page, page.songs.iter().filter(|s| downloadable(s)).count());
+                    }
+                });
+            }
+        });
+    }
+
+    /// Deezer's facts of album `page` with `count` songs, when Deezer is asked.
+    fn album_facts(&self, page: &yt::AlbumPage, count: usize) -> Option<AlbumFacts> {
+        let artist = page.album.artists.first().map_or(page.album.artist.as_str(), |a| a.name.as_str());
+        self.deezer.as_ref().and_then(|d| d.album(artist, &page.album.title, count))
+    }
+
     fn routed(&self, route: Route, host: &str) -> Result<Answer<'_, H>, Failure> {
         let data = |v: serde_json::Value| Ok(Answer::Json(200, json!({ "version": "2.0", "data": v }).to_string()));
         match route {
@@ -251,7 +273,7 @@ where
                 let page = self.youtube.album(&self.youtube_id(Kind::Album, n)?)?;
                 let songs: Vec<&yt::Song> = page.songs.iter().filter(|s| downloadable(s)).collect();
                 let mut album = self.album_ref(&page.album, songs.len());
-                let facts = self.deezer.as_ref().and_then(|d| d.album(page.album.artists.first().map_or(page.album.artist.as_str(), |a| a.name.as_str()), &page.album.title, songs.len()));
+                let facts = self.album_facts(&page, songs.len());
                 if let Some(f) = &facts {
                     album.upc = f.upc.clone();
                     album.release_date = better_date(album.release_date.as_deref(), f.release_date.as_deref());
@@ -542,6 +564,25 @@ mod tests {
         assert_eq!(asked, covers::url(song.thumbnail.as_deref().unwrap(), 640));
         let Answer::Image(again) = api.answer(&format!("/images/{cover}/640x640.jpg"), "", "resources.tidal.com") else { panic!("no image") };
         assert_eq!(again, b"JPEG", "kept: no answer was left to fetch it again");
+    }
+
+    #[test]
+    fn a_search_s_albums_are_looked_up_on_deezer_once_answered() {
+        let searched = YouTube::new(Fake::new(search())).search("daft punk").unwrap();
+        let mut answers = search();
+        answers.extend((0..searched.albums.len().min(COUNTED)).map(|_| (200, fixture("album"))));
+        let mut api = api("search-deezer", answers);
+        // Deezer that never answers: each lookup is one request, and its None is kept.
+        api.deezer = Some(Deezer::new(Fake::new(Vec::new())));
+        ok(&api, "/search/", "al=daft%20punk");
+        let asked = || api.deezer.as_ref().unwrap().http.asked.lock().unwrap().len();
+        assert_eq!(asked(), 0, "not while the search is answered");
+        api.after("/search/", "al=daft%20punk");
+        let looked_up = asked();
+        assert!(looked_up > 0);
+        let n = ok(&api, "/search/", "al=daft%20punk")["data"]["albums"]["items"][0]["id"].as_i64().unwrap();
+        ok(&api, "/album/", &format!("id={n}"));
+        assert_eq!(asked(), looked_up, "the album opened from what was kept");
     }
 
     #[test]

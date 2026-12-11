@@ -84,6 +84,7 @@ fn serve(server: &Server, api: &Arc<Api<Wire>>) {
             };
             let outcome = sent.map_or_else(|e| format!(" (not sent: {e})"), |()| String::new());
             eprintln!("{status} {host}{url} {} ms{outcome}", started.elapsed().as_millis());
+            api.after(path, query);
         });
     }
 }
