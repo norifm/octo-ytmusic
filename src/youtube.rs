@@ -61,6 +61,11 @@ pub fn aac(stream: &yt::Stream) -> Option<Audio> {
     Some(Audio { url: format.url.clone(), length: format.length? })
 }
 
+/// Whether `s` has its length and, unless it is a video, its album.
+fn complete(s: &yt::Song) -> bool {
+    s.duration > 0 && (s.video || s.album.is_some())
+}
+
 /// The search `query` stands for: YouTube finds the same whatever its case and spacing.
 fn key(query: &str) -> String {
     query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
@@ -215,9 +220,15 @@ where
         }
     }
 
-    /// `query`'s search whole when it comes within `wait` of its first part, else its first part.
-    pub fn search_soon(self: &Arc<Self>, query: &str, wait: Duration) -> Result<yt::SearchResults, Failure> {
-        let first = self.search_first(query)?;
+    /// `query`'s songs, each with its length and, unless it is a video, its album: the search's first
+    /// part when it has them all; else the whole search, waited for up to `wait`, past which the first
+    /// part without the songs that lack them. A song sent without either is kept that way by whoever
+    /// asked: shown as 0:00 and without a cover.
+    pub fn search_songs(self: &Arc<Self>, query: &str, wait: Duration) -> Result<yt::SearchResults, Failure> {
+        let mut first = self.search_first(query)?;
+        if first.songs.iter().all(complete) {
+            return Ok(first);
+        }
         let until = Instant::now() + wait;
         let key = key(query);
         let mut found = self.firsts.found.lock().unwrap();
@@ -227,6 +238,7 @@ where
             }
             let now = Instant::now();
             if now >= until {
+                first.songs.retain(complete);
                 return Ok(first);
             }
             found = self.firsts.came.wait_timeout(found, (until - now).min(Duration::from_millis(20))).unwrap().0;
@@ -638,6 +650,19 @@ pub mod tests {
         assert!(yt.searches.ready(&key("daft punk")).is_none(), "while the lengths are still asked for");
         go.send(()).unwrap();
         assert_eq!(yt.search("daft punk").unwrap().albums, first.albums);
+    }
+
+    #[test]
+    fn a_search_s_songs_wait_for_their_lengths_and_albums() {
+        let (go, held) = std::sync::mpsc::channel();
+        let yt = YouTube::new(Fake { queue_held: Mutex::new(Some(held)), ..Fake::routed(Vec::new()) });
+        let first = yt.search_first("daft punk").unwrap();
+        assert!(!first.songs.iter().all(complete), "the fixture's first part lacks some");
+        let soon = yt.search_songs("daft punk", Duration::from_millis(30)).unwrap();
+        assert!(!soon.songs.is_empty() && soon.songs.iter().all(complete), "past the wait, only the songs that have them");
+        go.send(()).unwrap();
+        let whole = yt.search_songs("daft punk", Duration::from_secs(5)).unwrap();
+        assert_eq!(whole.songs.len(), first.songs.len(), "the whole search, every song");
     }
 
     #[test]

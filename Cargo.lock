@@ -279,7 +279,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 [[package]]
 name = "innertube-music"
 version = "0.1.0"
-source = "git+https://github.com/filipton/innertube-music?rev=d967e31463646cc942b2b575a5964bcfa1848347#d967e31463646cc942b2b575a5964bcfa1848347"
+source = "git+https://github.com/filipton/innertube-music?rev=74febaef5a16e38f4826f8f6ec9d6084eeac1168#74febaef5a16e38f4826f8f6ec9d6084eeac1168"
 dependencies = [
  "serde_json",
  "sha1_smol",

@@ -163,6 +163,9 @@ const COVER_PX: u32 = 1200;
 
 /// How long a search's song lengths, and its albums' and playlists' song counts, are waited for by
 /// default once it has found them.
+/// How long a search's songs wait for the lengths and albums their rows lack: one more request.
+const SONGS_WAIT: Duration = Duration::from_secs(3);
+
 pub const COUNT_WAIT: Duration = Duration::ZERO;
 
 /// How long a search typed out is (in characters) before YouTube's suggestion for it is searched ahead.
@@ -237,7 +240,7 @@ where
         let data = |v: serde_json::Value| Ok(Answer::Json(200, json!({ "version": "2.0", "data": v }).to_string()));
         match route {
             Route::SearchSongs(q) => {
-                let songs: Vec<Track> = self.youtube.search_soon(&q, self.count_wait)?.songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect();
+                let songs: Vec<Track> = self.youtube.search_songs(&q, SONGS_WAIT)?.songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect();
                 data(json!(listing(songs)))
             }
             Route::SearchAlbums(q) => {
