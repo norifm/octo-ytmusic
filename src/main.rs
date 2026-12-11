@@ -42,7 +42,11 @@ fn main() {
     let deezer = (setting("DEEZER_LOOKUP", "true") != "false").then(|| Deezer::new(Wire::quick(Duration::from_secs(3))));
     let images = Wire::quick(Duration::from_secs(15));
     let covers = Covers::ahead(6, Arc::new(move |url: &str| youtube::image(&images, url)));
-    let mut api = Api::new(YouTube::new(Wire::new()), deezer, covers, ids, failing);
+    let wire = Wire::new();
+    // Where a search's requests go: YouTube Music's (four at once, then the pages it opens ahead) and
+    // the player's.
+    wire.keep_warm(&[("music.youtube.com", 12), ("www.youtube.com", 2)]);
+    let mut api = Api::new(YouTube::new(wire), deezer, covers, ids, failing);
     if let Ok(ms) = setting("COUNT_WAIT_MS", "").parse() {
         api.count_wait = Duration::from_millis(ms);
     }

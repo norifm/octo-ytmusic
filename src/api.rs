@@ -163,7 +163,7 @@ const COVER_PX: u32 = 1200;
 
 /// How long a search's song lengths, and its albums' and playlists' song counts, are waited for by
 /// default once it has found them.
-pub const COUNT_WAIT: Duration = Duration::from_millis(200);
+pub const COUNT_WAIT: Duration = Duration::ZERO;
 
 /// How long a search typed out is (in characters) before YouTube's suggestion for it is searched ahead.
 const GUESSED_FROM: usize = 3;
@@ -626,7 +626,9 @@ mod tests {
 
     #[test]
     fn albums_and_artists_of_a_search() {
-        let api = routed_api("search-kinds", Vec::new());
+        let mut api = routed_api("search-kinds", Vec::new());
+        // Counts waited for, as COUNT_WAIT_MS asks.
+        api.count_wait = Duration::from_secs(5);
         let albums = ok(&api, "/search/", "al=daft%20punk");
         assert_eq!(albums["data"]["albums"]["items"][0]["title"], "Random Access Memories");
         let album_page = YouTube::new(Fake::new(vec![(200, fixture("album"))])).album("x").unwrap();

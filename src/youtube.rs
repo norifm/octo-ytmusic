@@ -63,6 +63,9 @@ fn key(query: &str) -> String {
     query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// How often kept connections are asked over, to stay open ([`Wire::keep_warm`]).
+const WARM_EVERY: Duration = Duration::from_secs(100);
+
 /// One key's answer and when it came.
 type Entry<V> = Arc<Mutex<Option<(Instant, V)>>>;
 
@@ -142,23 +145,23 @@ where
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
     /// playlists are opened, each on a thread of its own, while the rest is asked for.
     pub fn search(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
-        self.searched_for(query, true)
+        self.searched_for(query)
     }
 
     /// Searches YouTube Music's first suggestion for `typed` (the search being typed) ahead, unless
-    /// it is what was typed: once it is typed out, it is found at once. Its albums and playlists
-    /// are not opened: most guesses are never asked for.
+    /// it is what was typed: once it is typed out, it is found at once, its albums and playlists
+    /// counted.
     pub fn guess(self: &Arc<Self>, typed: &str) {
         let Ok(suggested) = run(self.tube.suggestions(&self.http, typed)) else { return };
         if let Some(guess) = suggested.into_iter().next().filter(|g| key(g) != key(typed)) {
-            let _ = self.searched_for(&guess, false);
+            let _ = self.searched_for(&guess);
         }
     }
 
-    fn searched_for(self: &Arc<Self>, query: &str, ahead: bool) -> Result<yt::SearchResults, Failure> {
+    fn searched_for(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
         let query = key(query);
         self.searches.get_or(&query, || {
-            let found = run(self.tube.search_in_parts(&self.http, &query, |first| self.first_found(&query, first, ahead)));
+            let found = run(self.tube.search_in_parts(&self.http, &query, |first| self.first_found(&query, first)));
             self.firsts.came.notify_all();
             Ok(found?)
         })
@@ -204,12 +207,12 @@ where
         }
     }
 
-    fn first_found(self: &Arc<Self>, query: &str, first: &yt::SearchResults, ahead: bool) {
-        for a in first.albums.iter().take(COUNTED).filter(|_| ahead) {
+    fn first_found(self: &Arc<Self>, query: &str, first: &yt::SearchResults) {
+        for a in first.albums.iter().take(COUNTED) {
             let (me, id) = (Arc::clone(self), a.id.clone());
             std::thread::spawn(move || me.album(&id));
         }
-        for p in first.playlists.iter().take(COUNTED).filter(|_| ahead) {
+        for p in first.playlists.iter().take(COUNTED) {
             let (me, id) = (Arc::clone(self), p.id.clone());
             std::thread::spawn(move || me.playlist_header(&id));
         }
@@ -369,11 +372,40 @@ impl Wire {
             // the TLS handshakes.
             .max_idle_connections(64)
             .max_idle_connections_per_host(32)
+            // A connection is kept warm ([`Wire::keep_warm`]) between searches minutes apart.
+            .max_idle_age(Duration::from_secs(150))
             .build();
         Wire(config.into())
     }
 
+    /// Keeps `each` connections to each of `hosts` open, opening them now and asking over them every
+    /// [`WARM_EVERY`]: a search's requests then skip the name lookup and the TLS handshake (about 0.2
+    /// s on a server far from YouTube).
+    pub fn keep_warm(&self, hosts: &'static [(&'static str, usize)]) {
+        let wire = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::scope(|scope| {
+                for &(host, each) in hosts {
+                    for _ in 0..each {
+                        let wire = &wire;
+                        scope.spawn(move || wire.fetch(yt::Request { url: format!("https://{host}/generate_204"), ..yt::Request::default() }));
+                    }
+                }
+            });
+            std::thread::sleep(WARM_EVERY);
+        });
+    }
+
+    /// `r`'s answer; a request failing at once, on a kept connection the far end closed, is sent once more.
     fn fetch(&self, r: yt::Request) -> Result<yt::Response, String> {
+        let started = Instant::now();
+        match self.fetch_once(r.clone()) {
+            Err(_) if started.elapsed() < Duration::from_secs(1) => self.fetch_once(r),
+            answer => answer,
+        }
+    }
+
+    fn fetch_once(&self, r: yt::Request) -> Result<yt::Response, String> {
         let answer = match &r.body {
             Some(body) => {
                 let mut call = self.0.post(&r.url);
@@ -577,7 +609,6 @@ pub mod tests {
         yt.guess("pink flo");
         assert!(yt.searches.ready(&key("Pink  Floyd")).is_some(), "found at once, whatever its case and spacing");
         assert_eq!(yt.http.searches(), 4);
-        assert!(!yt.http.asked.lock().unwrap().iter().any(|r| r.url.contains("/v1/browse")), "its albums and playlists not opened");
         yt.guess("pink floyd");
         assert_eq!(yt.http.searches(), 4, "a suggestion already typed is not searched again");
     }
