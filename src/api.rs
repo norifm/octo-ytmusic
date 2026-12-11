@@ -152,17 +152,21 @@ pub struct Api<H> {
 /// How much of a file is asked first, for its `moov`: YouTube's is under a kilobyte.
 const HEAD: u64 = 64 * 1024;
 
+/// What names an artist's picture by the artist, looked up once it is fetched.
+const ARTIST_PICTURE: &str = "artist:";
+
 /// The size octo-fiesta fetches an artist's picture at (`750x750.jpg`).
 const ARTIST_PX: u32 = 750;
 
 /// The cover's size in a file.
 const COVER_PX: u32 = 1200;
 
-/// How long a search's counts are waited for by default.
+/// How long a search's song lengths, and its albums' and playlists' song counts, are waited for by
+/// default once it has found them.
 pub const COUNT_WAIT: Duration = Duration::from_millis(200);
 
-/// The longest a search's counts are waited for at all: octo-fiesta gives up on an answer after five seconds.
-const MOST_WAIT: Duration = Duration::from_secs(3);
+/// How long a search typed out is (in characters) before YouTube's suggestion for it is searched ahead.
+const GUESSED_FROM: usize = 3;
 
 impl<H: yt::Http + Send + Sync + 'static> Api<H>
 where
@@ -187,6 +191,12 @@ where
     /// soon as their pages come, so opening one (octo-fiesta does for each cover it shows) is answered
     /// from what was kept.
     pub fn after(&self, path: &str, query: &str) {
+        if let Some(Route::SearchSongs(q)) = route(path, query) {
+            if q.chars().count() >= GUESSED_FROM {
+                self.youtube.guess(&q);
+            }
+            return;
+        }
         let (Some(Route::SearchAlbums(q)), Some(_)) = (route(path, query), &self.deezer) else { return };
         let Ok(found) = self.youtube.search_first(&q) else { return };
         std::thread::scope(|scope| {
@@ -200,25 +210,18 @@ where
         });
     }
 
-    /// Each of `ids` as `ready` has it: waited for until all are there, or until `query`'s whole search
-    /// is in and [`Api::count_wait`] more has passed. One not kept nor being asked for is asked by
-    /// `open` on a thread of its own.
-    fn when_ready<T>(&self, query: &str, ids: &[String], ready: impl Fn(&str) -> Option<T>, open: fn(&YouTube<H>, &str)) -> Vec<Option<T>> {
+    /// Each of `ids` as `ready` has it: waited for until all are there, or [`Api::count_wait`]. One not
+    /// kept nor being asked for is asked by `open` on a thread of its own, and kept for next time.
+    fn when_ready<T>(&self, ids: &[String], ready: impl Fn(&str) -> Option<Option<T>>, open: fn(&YouTube<H>, &str)) -> Vec<Option<T>> {
         for id in ids.iter().filter(|id| ready(id).is_none()) {
             let (me, id) = (Arc::clone(&self.youtube), id.clone());
             std::thread::spawn(move || open(&me, &id));
         }
-        let (started, mut searched) = (Instant::now(), None::<Instant>);
+        let started = Instant::now();
         loop {
-            let got: Vec<Option<T>> = ids.iter().map(|id| ready(id)).collect();
-            if got.iter().all(Option::is_some) {
-                return got;
-            }
-            // A search that failed after its first part, or a page that never comes, is not waited
-            // for past octo-fiesta's patience.
-            let whole_in = self.youtube.searched(query) && searched.get_or_insert_with(Instant::now).elapsed() >= self.count_wait;
-            if whole_in || started.elapsed() >= MOST_WAIT {
-                return got;
+            let got: Vec<Option<Option<T>>> = ids.iter().map(|id| ready(id)).collect();
+            if got.iter().all(Option::is_some) || started.elapsed() >= self.count_wait {
+                return got.into_iter().map(Option::flatten).collect();
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -234,7 +237,7 @@ where
         let data = |v: serde_json::Value| Ok(Answer::Json(200, json!({ "version": "2.0", "data": v }).to_string()));
         match route {
             Route::SearchSongs(q) => {
-                let songs: Vec<Track> = self.youtube.search(&q)?.songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect();
+                let songs: Vec<Track> = self.youtube.search_soon(&q, self.count_wait)?.songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect();
                 data(json!(listing(songs)))
             }
             Route::SearchAlbums(q) => {
@@ -242,21 +245,26 @@ where
                 // when it is opened).
                 let found = self.youtube.search_first(&q)?.albums;
                 let ids: Vec<String> = found.iter().take(COUNTED).map(|a| a.id.clone()).collect();
-                let counts: Vec<usize> = self.when_ready(&q, &ids, |id| self.youtube.album_ready(id), |me, id| {
+                let counts: Vec<usize> = self.when_ready(&ids, |id| self.youtube.album_ready(id), |me, id| {
                     me.album(id).ok();
                 }).into_iter().map(|p| p.map_or(0, |p| p.songs.iter().filter(|s| downloadable(s)).count())).collect();
                 let albums: Vec<AlbumRef> = found.iter().enumerate().map(|(i, a)| self.album_ref(a, counts.get(i).copied().unwrap_or(0))).collect();
                 data(json!({ "albums": listing(albums) }))
             }
             Route::SearchArtists(q) => {
-                let artists: Vec<ArtistRef> = self.youtube.search(&q)?.artists.iter().map(|a| self.artist_ref(&a.id, &a.name, a.thumbnail.as_deref())).collect();
+                // An artist whose picture the search has not come with yet is given one looked up when
+                // it is shown.
+                let artists: Vec<ArtistRef> = self.youtube.search_first(&q)?.artists.iter().map(|a| ArtistRef {
+                    picture: Some(a.thumbnail.as_deref().map_or_else(|| hex(&format!("{ARTIST_PICTURE}{}", a.id)), |t| self.cover_id(t, &[ARTIST_PX]))),
+                    ..self.artist_ref(&a.id, &a.name, None)
+                }).collect();
                 data(json!({ "artists": listing(artists) }))
             }
             Route::SearchPlaylists(q) => {
                 // Search cards don't count a playlist's songs; each one's header does, opened ahead.
                 let found = self.youtube.search_first(&q)?.playlists;
                 let ids: Vec<String> = found.iter().take(COUNTED).map(|p| p.id.clone()).collect();
-                let headers = self.when_ready(&q, &ids, |id| self.youtube.playlist_header_ready(id), |me, id| {
+                let headers = self.when_ready(&ids, |id| self.youtube.playlist_header_ready(id), |me, id| {
                     me.playlist_header(id).ok();
                 });
                 let headed: Vec<yt::Playlist> = headers.into_iter().zip(&found).map(|(header, p)| {
@@ -344,7 +352,10 @@ where
                 Ok(Answer::Audio { length: audio.length, body: self.youtube.read(audio) })
             }
             Route::Image { cover, px } => {
-                let base = unhex(&cover).ok_or_else(|| Failure::NotFound(format!("no cover {cover}")))?;
+                let mut base = unhex(&cover).ok_or_else(|| Failure::NotFound(format!("no cover {cover}")))?;
+                if let Some(artist) = base.strip_prefix(ARTIST_PICTURE) {
+                    base = self.youtube.artist(artist)?.artist.thumbnail.ok_or_else(|| Failure::NotFound(format!("no picture of {artist}")))?;
+                }
                 let url = covers::url(&base, px);
                 if let Some(image) = self.covers.get(&url) {
                     return Ok(Answer::Image(image.to_vec()));

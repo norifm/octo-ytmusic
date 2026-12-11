@@ -71,7 +71,7 @@ cargo run --release
 | `PORT` | `8090` | Port to listen on |
 | `IDS_FILE` | `ids.tsv` (`/data/ids.tsv` in the image) | Where the numeric ids it gives out are kept |
 | `DEEZER_LOOKUP` | `true` | `false` to look nothing up on Deezer (see "Song details") |
-| `COUNT_WAIT_MS` | `200` | How long a search's albums and playlists wait for their song counts once its songs are found; those not counted by then show 0 until searched again |
+| `COUNT_WAIT_MS` | `200` | How long a search waits, once YouTube's first answers are in, for its songs' lengths and its albums' and playlists' song counts; what is not in by then is left out (0) until searched again |
 | `COVERS_PORT` | unset (`443` in the image) | Port to answer `resources.tidal.com` on over TLS; unset, not at all |
 | `SYSTEM_CA_FILE` | `/etc/ssl/certs/ca-certificates.crt` | The system's authorities, copied into `ca-bundle.crt` |
 | `FAIL_VIDEOS` | empty | YouTube video ids, comma-separated, whose download it refuses (502), to test a provider failure |

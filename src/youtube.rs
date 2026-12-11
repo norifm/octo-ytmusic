@@ -14,6 +14,9 @@ use innertube_music as yt;
 /// How long an answer is reused.
 const KEEP: Duration = Duration::from_secs(600);
 
+/// How long a failure is not waited for again.
+const FAILED_KEPT: Duration = Duration::from_secs(60);
+
 /// Why YouTube gave nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
@@ -55,15 +58,20 @@ pub fn aac(stream: &yt::Stream) -> Option<Audio> {
     Some(Audio { url: format.url.clone(), length: format.length? })
 }
 
+/// The search `query` stands for: YouTube finds the same whatever its case and spacing.
+fn key(query: &str) -> String {
+    query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
 /// One key's answer and when it came.
 type Entry<V> = Arc<Mutex<Option<(Instant, V)>>>;
 
-/// Answers kept by key until they are [`KEEP`] old.
-pub struct Kept<K, V>(Mutex<HashMap<K, Entry<V>>>);
+/// Answers kept by key until they are [`KEEP`] old, and when each key last failed.
+pub struct Kept<K, V>(Mutex<HashMap<K, Entry<V>>>, Mutex<HashMap<K, Instant>>);
 
 impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
     pub fn new() -> Self {
-        Kept(Mutex::new(HashMap::new()))
+        Kept(Mutex::new(HashMap::new()), Mutex::new(HashMap::new()))
     }
 
     /// The kept answer when there is one and nobody is asking for it now.
@@ -71,6 +79,16 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
         let slot = Arc::clone(self.0.lock().unwrap().get(key)?);
         let slot = slot.try_lock().ok()?;
         slot.as_ref().filter(|(at, _)| at.elapsed() < KEEP).map(|(_, v)| v.clone())
+    }
+
+    /// The kept answer, None for a key that failed less than [`FAILED_KEPT`] ago; nothing to wait for
+    /// either way.
+    pub fn settled(&self, key: &K) -> Option<Option<V>> {
+        if let Some(v) = self.ready(key) {
+            return Some(Some(v));
+        }
+        let failed = self.1.lock().unwrap().get(key).is_some_and(|at| at.elapsed() < FAILED_KEPT);
+        failed.then_some(None)
     }
 
     /// The kept answer, else `ask`'s. A key is locked while it is asked: octo-fiesta asks for a
@@ -83,7 +101,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
                 return Ok(v.clone());
             }
         }
-        let v = ask()?;
+        let v = ask().inspect_err(|_| {
+            self.1.lock().unwrap().insert(key.clone(), Instant::now());
+        })?;
         *slot = Some((Instant::now(), v.clone()));
         Ok(v)
     }
@@ -122,17 +142,33 @@ where
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
     /// playlists are opened, each on a thread of its own, while the rest is asked for.
     pub fn search(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
-        self.searches.get_or(&query.to_string(), || {
-            let found = run(self.tube.search_in_parts(&self.http, query, |first| self.first_found(query, first)));
+        self.searched_for(query, true)
+    }
+
+    /// Searches YouTube Music's first suggestion for `typed` (the search being typed) ahead, unless
+    /// it is what was typed: once it is typed out, it is found at once. Its albums and playlists
+    /// are not opened: most guesses are never asked for.
+    pub fn guess(self: &Arc<Self>, typed: &str) {
+        let Ok(suggested) = run(self.tube.suggestions(&self.http, typed)) else { return };
+        if let Some(guess) = suggested.into_iter().next().filter(|g| key(g) != key(typed)) {
+            let _ = self.searched_for(&guess, false);
+        }
+    }
+
+    fn searched_for(self: &Arc<Self>, query: &str, ahead: bool) -> Result<yt::SearchResults, Failure> {
+        let query = key(query);
+        self.searches.get_or(&query, || {
+            let found = run(self.tube.search_in_parts(&self.http, &query, |first| self.first_found(&query, first, ahead)));
             self.firsts.came.notify_all();
             Ok(found?)
         })
     }
 
-    /// `query`'s albums and playlists, as soon as its search has them: they don't wait for its songs'
-    /// lengths and artists' pictures.
+    /// `query`'s search as soon as its first requests answer: albums and playlists final, some songs
+    /// without their lengths and some artists without their pictures.
     pub fn search_first(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
-        if let Some(found) = self.searches.ready(&query.to_string()) {
+        let query = &key(query);
+        if let Some(found) = self.searches.ready(query) {
             return Ok(found);
         }
         let (me, q) = (Arc::clone(self), query.to_string());
@@ -150,12 +186,30 @@ where
         }
     }
 
-    fn first_found(self: &Arc<Self>, query: &str, first: &yt::SearchResults) {
-        for a in first.albums.iter().take(COUNTED) {
+    /// `query`'s search whole when it comes within `wait` of its first part, else its first part.
+    pub fn search_soon(self: &Arc<Self>, query: &str, wait: Duration) -> Result<yt::SearchResults, Failure> {
+        let first = self.search_first(query)?;
+        let until = Instant::now() + wait;
+        let key = key(query);
+        let mut found = self.firsts.found.lock().unwrap();
+        loop {
+            if let Some(whole) = self.searches.ready(&key) {
+                return Ok(whole);
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Ok(first);
+            }
+            found = self.firsts.came.wait_timeout(found, (until - now).min(Duration::from_millis(20))).unwrap().0;
+        }
+    }
+
+    fn first_found(self: &Arc<Self>, query: &str, first: &yt::SearchResults, ahead: bool) {
+        for a in first.albums.iter().take(COUNTED).filter(|_| ahead) {
             let (me, id) = (Arc::clone(self), a.id.clone());
             std::thread::spawn(move || me.album(&id));
         }
-        for p in first.playlists.iter().take(COUNTED) {
+        for p in first.playlists.iter().take(COUNTED).filter(|_| ahead) {
             let (me, id) = (Arc::clone(self), p.id.clone());
             std::thread::spawn(move || me.playlist_header(&id));
         }
@@ -165,19 +219,15 @@ where
         self.firsts.came.notify_all();
     }
 
-    /// Whether `query`'s whole search is kept.
-    pub fn searched(&self, query: &str) -> bool {
-        self.searches.ready(&query.to_string()).is_some()
+
+    /// Album `id`'s page when it is kept, None when it failed lately ([`Kept::settled`]).
+    pub fn album_ready(&self, id: &str) -> Option<Option<yt::AlbumPage>> {
+        self.albums.settled(&id.to_string())
     }
 
-    /// Album `id`'s page when it is kept.
-    pub fn album_ready(&self, id: &str) -> Option<yt::AlbumPage> {
-        self.albums.ready(&id.to_string())
-    }
-
-    /// Playlist `id`'s header when it is kept.
-    pub fn playlist_header_ready(&self, id: &str) -> Option<yt::Playlist> {
-        self.playlist_headers.ready(&id.to_string())
+    /// Playlist `id`'s header when it is kept, None when it failed lately ([`Kept::settled`]).
+    pub fn playlist_header_ready(&self, id: &str) -> Option<Option<yt::Playlist>> {
+        self.playlist_headers.settled(&id.to_string())
     }
 
     pub fn album(&self, id: &str) -> Result<yt::AlbumPage, Failure> {
@@ -422,6 +472,9 @@ pub mod tests {
                     _ => "search_artists",
                 });
             }
+            if request.url.contains("/music/get_search_suggestions") {
+                return Some("suggestions");
+            }
             if request.url.contains("/music/get_queue") {
                 return Some("queue");
             }
@@ -507,15 +560,26 @@ pub mod tests {
         let yt = YouTube::new(Fake { queue_held: Mutex::new(Some(held)), ..Fake::routed(Vec::new()) });
         let first = yt.search_first("daft punk").unwrap();
         assert!(!first.albums.is_empty() && !first.playlists.is_empty());
-        let opened = |yt: &YouTube<Fake>| yt.album_ready(&first.albums[0].id).is_some() && yt.playlist_header_ready(&first.playlists[0].id).is_some();
+        let opened = |yt: &YouTube<Fake>| yt.album_ready(&first.albums[0].id).flatten().is_some() && yt.playlist_header_ready(&first.playlists[0].id).flatten().is_some();
         let until = Instant::now() + Duration::from_secs(5);
         while !opened(&yt) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(opened(&yt), "its first album and playlist opened ahead");
-        assert!(!yt.searched("daft punk"), "while the lengths are still asked for");
+        assert!(yt.searches.ready(&key("daft punk")).is_none(), "while the lengths are still asked for");
         go.send(()).unwrap();
         assert_eq!(yt.search("daft punk").unwrap().albums, first.albums);
+    }
+
+    #[test]
+    fn what_is_being_typed_has_its_suggestion_searched_ahead() {
+        let yt = YouTube::new(Fake::routed(Vec::new()));
+        yt.guess("pink flo");
+        assert!(yt.searches.ready(&key("Pink  Floyd")).is_some(), "found at once, whatever its case and spacing");
+        assert_eq!(yt.http.searches(), 4);
+        assert!(!yt.http.asked.lock().unwrap().iter().any(|r| r.url.contains("/v1/browse")), "its albums and playlists not opened");
+        yt.guess("pink floyd");
+        assert_eq!(yt.http.searches(), 4, "a suggestion already typed is not searched again");
     }
 
     #[test]
