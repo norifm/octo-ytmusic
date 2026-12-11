@@ -1,21 +1,25 @@
 //! octo-ytmusic: YouTube Music behind the API of a SquidWTF Tidal instance, so an unmodified
 //! octo-fiesta (`MUSIC_SERVICE=SquidWTF`, `SQUIDWTF_SOURCE=Tidal`, `SQUIDWTF_INSTANCE=<this server>`)
-//! searches, browses and downloads from it. A test fixture: signed out, one request at a time per
-//! caller, answers kept for ten minutes.
+//! searches, browses and downloads from it. Signed out; a thread per request; YouTube's answers kept
+//! for ten minutes.
 
 mod api;
+mod deezer;
 mod ids;
+mod mp4;
+mod tls;
 mod youtube;
 
 use std::collections::HashSet;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tiny_http::{Header, Response, Server};
 
 use api::{Answer, Api};
+use deezer::Deezer;
 use ids::Ids;
 use youtube::{Wire, YouTube};
 
@@ -29,14 +33,34 @@ fn header(name: &str, value: &str) -> Header {
 
 fn main() {
     let address = format!("{}:{}", setting("BIND_ADDRESS", "0.0.0.0"), setting("PORT", "8090"));
-    let ids = Ids::open(PathBuf::from(setting("IDS_FILE", "ids.tsv"))).expect("the ids file reads");
+    let ids_file = PathBuf::from(setting("IDS_FILE", "ids.tsv"));
+    let ids = Ids::open(ids_file.clone()).expect("the ids file reads");
     let failing: HashSet<String> = setting("FAIL_VIDEOS", "").split(',').map(str::trim).filter(|v| !v.is_empty()).map(String::from).collect();
-    let api = Arc::new(Api::new(YouTube::new(Wire::new()), ids, failing));
+    // Off with DEEZER_LOOKUP=false: no ISRCs, BPMs or release days then.
+    let deezer = (setting("DEEZER_LOOKUP", "true") != "false").then(|| Deezer::new(Wire::quick(Duration::from_secs(3))));
+    let api = Arc::new(Api::new(YouTube::new(Wire::new()), deezer, ids, failing));
+
+    // Covers while browsing: answer resources.tidal.com over TLS (see tls.rs). Off unless COVERS_PORT is set.
+    if let Some(port) = env::var("COVERS_PORT").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+        let dir = ids_file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let system = PathBuf::from(setting("SYSTEM_CA_FILE", "/etc/ssl/certs/ca-certificates.crt"));
+        let ssl = tls::prepare(dir, &system).unwrap_or_else(|e| panic!("cannot make the covers certificate in {}: {e}", dir.display()));
+        let covers = format!("{}:{port}", setting("BIND_ADDRESS", "0.0.0.0"));
+        let server = Server::https(&covers, ssl).unwrap_or_else(|e| panic!("cannot listen on {covers}: {e}"));
+        eprintln!("covers for {} on https://{covers}; octo-fiesta trusts {}", tls::HOST, dir.join("ca-bundle.crt").display());
+        let api = Arc::clone(&api);
+        std::thread::spawn(move || serve(&server, &api));
+    }
+
     let server = Server::http(&address).unwrap_or_else(|e| panic!("cannot listen on {address}: {e}"));
     eprintln!("octo-ytmusic listening on http://{address}");
+    serve(&server, &api);
+}
 
+/// Answers `server`'s requests, each on a thread of its own.
+fn serve(server: &Server, api: &Arc<Api<Wire>>) {
     for request in server.incoming_requests() {
-        let api = Arc::clone(&api);
+        let api = Arc::clone(api);
         std::thread::spawn(move || {
             let started = Instant::now();
             let url = request.url().to_string();
@@ -47,7 +71,7 @@ fn main() {
                     let response = Response::from_string(body).with_status_code(status).with_header(header("Content-Type", "application/json"));
                     (status, request.respond(response))
                 }
-                Answer::Redirect(to) => (302, request.respond(Response::empty(302).with_header(header("Location", &to)))),
+                Answer::Image(bytes) => (200, request.respond(Response::from_data(bytes).with_header(header("Content-Type", "image/jpeg")))),
                 Answer::Audio { length, body } => {
                     // With its length, as a CDN sends a file: tiny_http would chunk it.
                     let response = Response::new(200.into(), vec![header("Content-Type", "audio/mp4")], body, Some(length as usize), None).with_chunked_threshold(usize::MAX);
@@ -55,7 +79,7 @@ fn main() {
                 }
             };
             let outcome = sent.map_or_else(|e| format!(" (not sent: {e})"), |()| String::new());
-            eprintln!("{status} {url} {} ms{outcome}", started.elapsed().as_millis());
+            eprintln!("{status} {host}{url} {} ms{outcome}", started.elapsed().as_millis());
         });
     }
 }

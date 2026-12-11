@@ -1,17 +1,62 @@
 # octo-ytmusic
 
-YouTube Music behind the API of a SquidWTF Tidal instance (a hifi-api server), for testing
-[octo-fiesta](https://github.com/V1ck3s/octo-fiesta) with a real provider and no account.
+YouTube Music as a provider for [octo-fiesta](https://github.com/V1ck3s/octo-fiesta), with no
+changes to octo-fiesta. It needs no account and no fork.
 
-An unmodified octo-fiesta set to its SquidWTF provider with the Tidal source asks this server instead
-of a Tidal instance. It then searches YouTube Music, shows its albums and artists, and downloads its
-songs into the library like any provider song. The server signs in to nothing: YouTube Music is used
-as a visitor, through [innertube-music](https://github.com/filipton/innertube-music) (the crate nori's
-YouTube Music plugin uses).
+The server speaks the API of a SquidWTF Tidal instance (a hifi-api server). octo-fiesta's SquidWTF
+provider can be pointed at any such instance by URL, so a stock octo-fiesta image asks this server
+and gets YouTube Music back. It can search songs, albums, artists and playlists, open album, artist
+and playlist pages, and download songs into the library like any provider's. The server signs in to
+nothing: it uses YouTube Music as a visitor, through
+[innertube-music](https://github.com/filipton/innertube-music) (the crate nori's YouTube Music plugin
+uses).
 
-This is a test fixture. Use it for a few searches and songs, not for filling a library.
+## Plug it in
 
-## Run it
+Add it next to octo-fiesta in the same Compose file:
+
+```yaml
+services:
+  octo-ytmusic:
+    build: ./octo-ytmusic            # a checkout of this repository
+    restart: unless-stopped
+    volumes:
+      - ./octo-ytmusic-data:/data   # ids.tsv and the covers' certificate authority
+    networks:
+      default:
+        aliases: [resources.tidal.com]   # covers while browsing, see "Covers"
+
+  octo-fiesta:
+    # ... as it is, plus:
+    depends_on:
+      octo-ytmusic: {condition: service_healthy}
+    environment:
+      - SSL_CERT_FILE=/octo-ytmusic/ca-bundle.crt
+    volumes:
+      - ./octo-ytmusic-data:/octo-ytmusic:ro
+```
+
+Then set these in octo-fiesta's `.env` (its `docker-compose.yml` maps the names):
+
+```sh
+MUSIC_SERVICE=SquidWTF
+SQUIDWTF_SOURCE=Tidal
+SQUIDWTF_INSTANCE=http://octo-ytmusic:8090
+SQUIDWTF_QUALITY=HIGH
+```
+
+Without octo-fiesta's Compose file, the same settings are `Subsonic__MusicService=SquidWTF`,
+`SquidWTF__Source=Tidal`, `SquidWTF__Instances__0=http://octo-ytmusic:8090` and
+`SquidWTF__Quality=HIGH`.
+
+`SQUIDWTF_QUALITY=HIGH` matches what the server delivers (AAC). octo-fiesta then never takes a
+downloaded song for one below the configured quality, so `AUTO_UPGRADE_QUALITY` never downloads it
+again.
+
+At startup octo-fiesta logs `SquidWTF Provider: DEPRECATED`. The warning is about squid.wtf's own
+servers, which are down. The provider still works against any instance, this one included.
+
+### Without Docker
 
 ```sh
 cargo run --release
@@ -21,46 +66,47 @@ cargo run --release
 |---|---|---|
 | `BIND_ADDRESS` | `0.0.0.0` | Address to listen on |
 | `PORT` | `8090` | Port to listen on |
-| `IDS_FILE` | `ids.tsv` | Where the numeric ids it gives out are kept (see below) |
+| `IDS_FILE` | `ids.tsv` (`/data/ids.tsv` in the image) | Where the numeric ids it gives out are kept |
+| `DEEZER_LOOKUP` | `true` | `false` to look nothing up on Deezer (see "Song details") |
+| `COVERS_PORT` | unset (`443` in the image) | Port to answer `resources.tidal.com` on over TLS; unset, not at all |
+| `SYSTEM_CA_FILE` | `/etc/ssl/certs/ca-certificates.crt` | The system's authorities, copied into `ca-bundle.crt` |
 | `FAIL_VIDEOS` | empty | YouTube video ids, comma-separated, whose download it refuses (502), to test a provider failure |
-
-## Point octo-fiesta at it
-
-In octo-fiesta's `.env` (its `docker-compose.yml` maps these names):
-
-```sh
-MUSIC_SERVICE=SquidWTF
-SQUIDWTF_SOURCE=Tidal
-SQUIDWTF_INSTANCE=http://host.docker.internal:8090
-```
-
-Without its compose file, the same settings are `Subsonic__MusicService=SquidWTF`,
-`SquidWTF__Source=Tidal` and `SquidWTF__Instances__0=http://host.docker.internal:8090`. Use an
-address that octo-fiesta's container can reach.
-
-octo-fiesta marks SquidWTF as deprecated and may remove it in a later release. This was tested
-with octo-fiesta `dev` at `fe01a58`.
 
 ## What octo-fiesta gets
 
 | octo-fiesta asks | This server answers from |
 |---|---|
-| `/search/?s=`, `?al=`, `?a=` | One YouTube Music search, kept for ten minutes |
-| `/search/?p=` | No playlists |
-| `/info/?id=` | The song as a listing showed it, else its radio queue's first song |
-| `/album/?id=` | The album page, with track numbers and year |
+| `/search/?s=`, `?al=`, `?a=`, `?p=` | One YouTube Music search, kept for ten minutes; the first ten albums' and playlists' pages, opened side by side for their song counts |
+| `/info/?id=` | The song as a listing showed it (else its radio queue's first song), with Deezer's details |
+| `/album/?id=` | The album page, with track numbers, and Deezer's details |
 | `/artist/?id=`, `/artist/?f=` | The artist page and its albums |
+| `/playlist/?id=` | The playlist page with all its songs |
 | `/track/?id=` | A manifest naming `/audio/<id>` on this server |
-| `/audio/<id>` | YouTube's AAC (128 kbps, in MP4), fetched in 10 MiB ranges |
+| `/audio/<id>` | YouTube's AAC (128 kbps, in MP4) with the song's cover put in, fetched in 10 MiB ranges |
+| `https://resources.tidal.com/images/<cover>/<size>.jpg` | The YouTube cover at that size |
 
-The audio is AAC in MP4, as YouTube serves it. octo-fiesta saves it as `.m4a`, tags it, embeds the
-cover and sets its duration; Navidrome indexes and serves it as it is. innertube-music picks Opus in
-WebM to play, which octo-fiesta would save as `.mp3`, so the server takes the AAC from the same player
-answer. Nothing is transcoded and no ffmpeg is needed.
+The audio is AAC in MP4, as YouTube serves it, so nothing is transcoded and no ffmpeg is needed.
+octo-fiesta saves it as `.m4a`, tags it and writes its lyrics (from LRCLIB). Navidrome indexes the
+file and serves it unchanged.
 
-The imitated API names everything by 64-bit integers, YouTube by strings. Each YouTube id gets a
+octo-fiesta lists a playlist search's results as albums, as it does for every provider.
+
+## Song details
+
+YouTube Music gives a visitor a song's explicit badge, but no ISRC, BPM, disc or full release date.
+Those are looked up on Deezer's public API (no account) for a song's details and for an album page,
+which is what octo-fiesta reads before a download; searches look up nothing. A song is matched by
+artist, title and length (within 7 seconds), preferring the one on the same album; an album by artist,
+title and song count. The ISRC is what octo-fiesta's `MUSICBRAINZ_LOOKUP` starts from, so with it
+downloads get their MusicBrainz ids too. A song Deezer doesn't have, or a slow answer (over 3
+seconds), leaves it as YouTube gave it.
+
+## Ids
+
+The imitated API names everything by 64-bit integers; YouTube uses strings. Each YouTube id gets a
 number derived from it, and the pairs are kept in `IDS_FILE`. octo-fiesta stores the numbers in its
-mappings, so keep the file: without it, the server answers 404 for the numbers it gave out before.
+mappings, so keep the file. Without it, the server answers 404 for the numbers it gave out before.
+The numbers are a hash of the YouTube id, so a new server hands out the same numbers again.
 
 Errors use hifi-api's statuses: 404 for an unknown id, 403 for a song YouTube will not play, 502 when
 YouTube cannot be asked. octo-fiesta takes a 404 as an answer and any other error as a broken
@@ -69,36 +115,33 @@ instance.
 ## Covers
 
 octo-fiesta builds every album and song cover address itself, on
-`https://resources.tidal.com/images/<cover>/<size>.jpg`. Only artist pictures come from this server's
-answers. So, as it is, octo-fiesta shows no album covers and embeds none.
+`https://resources.tidal.com/images/<cover>/<size>.jpg`. With the Compose setup above, that name
+reaches this server on octo-fiesta's network (the alias), and the server answers it over TLS with the
+YouTube cover. octo-fiesta trusts it through `ca-bundle.crt`: the system's authorities plus one the
+server made on its first start and keeps in `/data`. The service is healthy once that file is written,
+so octo-fiesta waits for it. Only octo-fiesta's own requests see the alias; nothing else on the
+machine is touched. octo-fiesta also proxies covers to its clients, so clients get them too.
 
-To have covers in a test, send that host to this server. The server answers
-`/images/<cover>/<size>.jpg` with a redirect to the YouTube image. In Docker:
-
-1. Run [Caddy](https://caddyserver.com/) on octo-fiesta's network with the network alias
-   `resources.tidal.com` and this Caddyfile:
-
-   ```
-   {
-   	skip_install_trust
-   }
-   resources.tidal.com {
-   	tls internal
-   	reverse_proxy host.docker.internal:8090
-   }
-   ```
-
-2. Make octo-fiesta trust Caddy's certificate: append Caddy's
-   `/data/caddy/pki/authorities/local/root.crt` to a copy of octo-fiesta's
-   `/etc/ssl/certs/ca-certificates.crt`, mount the copy, and set `SSL_CERT_FILE` to it.
+Without the alias and the bundle (`COVERS_PORT` unset, or the server outside Docker), covers still
+work for the library: the server puts each song's cover (1200 px) into the file it sends, and
+octo-fiesta keeps a cover that is already in the file when its own fetch fails. Only covers of music
+not downloaded yet stay blank while browsing; artist pictures show either way.
 
 ## What it does not do
 
-- Playlists, lyrics, explicit flags, ISRCs and genres.
+- Genres: octo-fiesta reads none from a SquidWTF Tidal instance.
 - Age-restricted videos: YouTube refuses them to a visitor (403).
-- Track numbers for a song found by a search: 0, unless octo-fiesta read its album page first.
-- Quality settings: every song is the same AAC, whatever `SQUIDWTF_QUALITY` says. octo-fiesta
-  announces it as AAC 320 kbps until it is downloaded.
+- Live streams: they never end, so they are left out of every listing.
+- Track numbers for a song found by a search: 0, unless octo-fiesta read its album page first (it
+  does before a download).
+- Quality settings: every song is YouTube's AAC 128 kbps. octo-fiesta names the quality of a
+  `HIGH` download `AAC_320` itself; the file is what it is, and Navidrome shows its real bitrate.
+
+## Tested with
+
+Upstream octo-fiesta `dev` at `1e0104d` (2026-12-10) and Navidrome 0.64.0, with the Compose setup
+above: search with song counts, album, artist and playlist pages, covers while browsing, and downloads
+with their cover, ISRC and lyrics.
 
 ## Tests
 
@@ -106,5 +149,5 @@ To have covers in a test, send that host to this server. The server answers
 cargo test
 ```
 
-The tests answer every request with recorded YouTube answers from innertube-music's fixtures; none
-uses the network.
+The tests answer every request with recorded YouTube answers from innertube-music's fixtures and
+written Deezer ones; none uses the network.

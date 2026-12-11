@@ -1,4 +1,4 @@
-//! Numbers for YouTube's ids. The imitated API names songs, albums and artists by 64-bit integers;
+//! Numbers for YouTube's ids. The imitated API names songs, albums and artists by 64-bit integers (playlists by a string, here the same number);
 //! YouTube by strings (`dQw4w9WgXcQ`, `MPREb_…`, `UC…`). Each string gets a number derived from it, and
 //! the pairs are kept in a file: octo-fiesta stores the numbers in its mappings, so they must outlive a
 //! restart.
@@ -14,6 +14,7 @@ pub enum Kind {
     Song,
     Album,
     Artist,
+    Playlist,
 }
 
 impl Kind {
@@ -22,11 +23,12 @@ impl Kind {
             Kind::Song => "song",
             Kind::Album => "album",
             Kind::Artist => "artist",
+            Kind::Playlist => "playlist",
         }
     }
 
     fn from_tag(tag: &str) -> Option<Kind> {
-        [Kind::Song, Kind::Album, Kind::Artist].into_iter().find(|k| k.tag() == tag)
+        [Kind::Song, Kind::Album, Kind::Artist, Kind::Playlist].into_iter().find(|k| k.tag() == tag)
     }
 }
 

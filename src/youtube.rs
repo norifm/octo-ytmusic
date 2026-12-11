@@ -10,7 +10,6 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use innertube_music as yt;
-use serde_json::Value;
 
 /// How long an answer is reused.
 const KEEP: Duration = Duration::from_secs(600);
@@ -47,31 +46,29 @@ pub struct Audio {
     pub length: u64,
 }
 
-/// The AAC format of a player answer. innertube-music's `player` picks Opus in WebM, which
-/// octo-fiesta's SquidWTF path would save as `.mp3`; the same answer also lists the AAC.
-pub fn aac(answer: &[u8]) -> Option<Audio> {
-    let v: Value = serde_json::from_slice(answer).ok()?;
-    let format = v.pointer("/streamingData/adaptiveFormats")?.as_array()?.iter().find(|f| f.get("itag").and_then(Value::as_u64) == Some(140))?;
-    Some(Audio {
-        url: format.get("url")?.as_str()?.to_string(),
-        length: format.get("contentLength")?.as_str()?.parse().ok()?,
-    })
+/// The AAC in MP4 of a stream: 128 kbps (itag 140), else the richest one whose length YouTube gives.
+/// innertube-music picks Opus in WebM to play, which octo-fiesta's SquidWTF path would save as `.mp3`;
+/// the same answer lists the AAC beside it.
+pub fn aac(stream: &yt::Stream) -> Option<Audio> {
+    let sized = || stream.formats.iter().filter(|f| f.mime.starts_with("audio/mp4") && f.length.is_some());
+    let format = sized().find(|f| f.itag == 140).or_else(|| sized().max_by_key(|f| f.bit_rate))?;
+    Some(Audio { url: format.url.clone(), length: format.length? })
 }
 
 /// One key's answer and when it came.
 type Entry<V> = Arc<Mutex<Option<(Instant, V)>>>;
 
 /// Answers kept by key until they are [`KEEP`] old.
-struct Kept<K, V>(Mutex<HashMap<K, Entry<V>>>);
+pub struct Kept<K, V>(Mutex<HashMap<K, Entry<V>>>);
 
 impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Kept(Mutex::new(HashMap::new()))
     }
 
     /// The kept answer, else `ask`'s. A key is locked while it is asked: octo-fiesta asks for a
     /// search's songs, albums and artists at once, and they wait for one search instead of making three.
-    fn get_or(&self, key: &K, ask: impl FnOnce() -> Result<V, Failure>) -> Result<V, Failure> {
+    pub fn get_or(&self, key: &K, ask: impl FnOnce() -> Result<V, Failure>) -> Result<V, Failure> {
         let slot = Arc::clone(self.0.lock().unwrap().entry(key.clone()).or_default());
         let mut slot = slot.lock().unwrap();
         if let Some((at, v)) = &*slot {
@@ -86,11 +83,13 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
 }
 
 pub struct YouTube<H> {
-    http: H,
+    pub(crate) http: H,
     tube: yt::InnerTube,
     searches: Kept<String, yt::SearchResults>,
     albums: Kept<String, yt::AlbumPage>,
     artists: Kept<String, yt::ArtistPage>,
+    playlists: Kept<String, yt::PlaylistPage>,
+    playlist_headers: Kept<String, yt::Playlist>,
 }
 
 impl<H: yt::Http + Sync> YouTube<H>
@@ -98,7 +97,7 @@ where
     H::Error: std::fmt::Display,
 {
     pub fn new(http: H) -> Self {
-        YouTube { http, tube: yt::InnerTube::default(), searches: Kept::new(), albums: Kept::new(), artists: Kept::new() }
+        YouTube { http, tube: yt::InnerTube::default(), searches: Kept::new(), albums: Kept::new(), artists: Kept::new(), playlists: Kept::new(), playlist_headers: Kept::new() }
     }
 
     pub fn search(&self, query: &str) -> Result<yt::SearchResults, Failure> {
@@ -113,6 +112,16 @@ where
         self.artists.get_or(&id.to_string(), || Ok(run(self.tube.artist(&self.http, id))?))
     }
 
+    /// Playlist `id` (`VL...`) with all its songs.
+    pub fn playlist(&self, id: &str) -> Result<yt::PlaylistPage, Failure> {
+        self.playlists.get_or(&id.to_string(), || Ok(run(self.tube.playlist(&self.http, id))?))
+    }
+
+    /// Playlist `id` as its page's header shows it (its song count): one request.
+    pub fn playlist_header(&self, id: &str) -> Result<yt::Playlist, Failure> {
+        self.playlist_headers.get_or(&id.to_string(), || Ok(run(self.tube.playlist_header(&self.http, id))?))
+    }
+
     /// Song `video` as its radio queue lists it first: there is no call for one song's details.
     pub fn song(&self, video: &str) -> Result<yt::Song, Failure> {
         let queue = run(self.tube.radio(&self.http, video))?;
@@ -121,34 +130,35 @@ where
 
     /// Where `video`'s AAC is, asked anew each time: its URL expires.
     pub fn audio(&self, video: &str) -> Result<Audio, Failure> {
-        let recorder = Recorder { http: &self.http, last: Mutex::new(Vec::new()) };
-        run(self.tube.player(&recorder, video))?;
-        let answer = recorder.last.into_inner().unwrap();
-        aac(&answer).ok_or_else(|| Failure::Refused(format!("no AAC audio for {video}")))
+        let stream = run(self.tube.player(&self.http, video))?;
+        aac(&stream).ok_or_else(|| Failure::Refused(format!("no AAC audio for {video}")))
     }
 
     /// `audio`'s bytes, asked a part at a time as they are read.
     pub fn read(&self, audio: Audio) -> Parts<'_, H> {
-        Parts { http: &self.http, audio, next: 0, part: io::Cursor::new(Vec::new()) }
+        self.read_after(audio, Vec::new(), 0)
     }
-}
 
-/// Keeps the body of the last answer it fetched.
-struct Recorder<'a, H> {
-    http: &'a H,
-    last: Mutex<Vec<u8>>,
-}
+    /// `first`, then `audio`'s bytes from byte `from` on.
+    pub fn read_after(&self, audio: Audio, first: Vec<u8>, from: u64) -> Parts<'_, H> {
+        Parts { http: &self.http, audio, next: from, part: io::Cursor::new(first) }
+    }
 
-impl<H: yt::Http + Sync> yt::Http for Recorder<'_, H> {
-    type Error = H::Error;
-
-    fn send(&self, request: yt::Request) -> impl Future<Output = Result<yt::Response, H::Error>> + Send {
-        let sent = self.http.send(request);
-        async move {
-            let answer = sent.await?;
-            *self.last.lock().unwrap() = answer.body.clone();
-            Ok(answer)
+    /// The first `n` bytes of `audio` (all of it when shorter).
+    pub fn head(&self, audio: &Audio, n: u64) -> Result<Vec<u8>, Failure> {
+        let last = n.min(audio.length).saturating_sub(1);
+        let request = yt::Request { url: audio.url.clone(), headers: vec![("Range".into(), format!("bytes=0-{last}"))], body: None };
+        let answer = run(self.http.send(request)).map_err(|e| Failure::Upstream(e.to_string()))?;
+        if answer.status != 206 || answer.body.len() as u64 != last + 1 {
+            return Err(Failure::Upstream(format!("YouTube answered {} with {} of {} bytes", answer.status, answer.body.len(), last + 1)));
         }
+        Ok(answer.body)
+    }
+
+    /// The image at `url`, None when it does not come.
+    pub fn image(&self, url: &str) -> Option<Vec<u8>> {
+        let answer = run(self.http.send(yt::Request { url: url.to_string(), ..yt::Request::default() })).ok()?;
+        (answer.status == 200 && !answer.body.is_empty()).then_some(answer.body)
     }
 }
 
@@ -212,25 +222,43 @@ pub struct Wire(ureq::Agent);
 
 impl Wire {
     pub fn new() -> Self {
-        Wire(ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(30)).build())
+        Wire::with(ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(10))).timeout_recv_body(Some(Duration::from_secs(30))))
+    }
+
+    /// A wire that gives up on a request after `limit` in all.
+    pub fn quick(limit: Duration) -> Self {
+        Wire::with(ureq::Agent::config_builder().timeout_global(Some(limit)))
+    }
+
+    fn with(config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>) -> Self {
+        let config = config
+            // An error status is an answer: innertube-music reads it.
+            .http_status_as_error(false)
+            .build();
+        Wire(config.into())
     }
 
     fn fetch(&self, r: yt::Request) -> Result<yt::Response, String> {
-        let mut call = if r.body.is_some() { self.0.post(&r.url) } else { self.0.get(&r.url) };
-        for (name, value) in &r.headers {
-            call = call.set(name, value);
-        }
         let answer = match &r.body {
-            Some(body) => call.set("Content-Type", "application/json").send_string(body),
-            None => call.call(),
-        };
-        let answer = match answer {
-            Ok(a) | Err(ureq::Error::Status(_, a)) => a,
-            Err(e) => return Err(e.to_string()),
-        };
-        let status = answer.status();
-        let mut body = Vec::new();
-        answer.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
+            Some(body) => {
+                let mut call = self.0.post(&r.url);
+                for (name, value) in &r.headers {
+                    call = call.header(name, value);
+                }
+                call.content_type("application/json").send(body.as_bytes())
+            }
+            None => {
+                let mut call = self.0.get(&r.url);
+                for (name, value) in &r.headers {
+                    call = call.header(name, value);
+                }
+                call.call()
+            }
+        }
+        .map_err(|e| e.to_string())?;
+        let status = answer.status().as_u16();
+        // No size limit: an audio part is 10 MiB, ureq's default limit.
+        let body = answer.into_body().with_config().limit(u64::MAX).read_to_vec().map_err(|e| e.to_string())?;
         Ok(yt::Response { status, body, set_cookies: Vec::new() })
     }
 }
@@ -299,19 +327,23 @@ pub mod tests {
     }
 
     #[test]
-    fn the_aac_of_a_player_answer() {
-        let audio = aac(&fixture("player")).unwrap();
+    fn audio_is_the_aac_beside_the_crate_s_pick() {
+        let yt = YouTube::new(Fake::new(vec![(200, fixture("player"))]));
+        let audio = yt.audio("x").unwrap();
         assert!(audio.url.contains("itag=140"), "{}", audio.url);
         assert!(audio.length > 1_000_000);
-    }
-
-    #[test]
-    fn audio_is_the_aac_of_the_answer_the_crate_found_playable() {
-        let yt = YouTube::new(Fake::new(vec![(200, fixture("player"))]));
-        assert!(yt.audio("x").unwrap().url.contains("itag=140"));
 
         let yt = YouTube::new(Fake::new(vec![(200, fixture("unplayable"))]));
         assert_eq!(yt.audio("x"), Err(Failure::Refused("This video is unavailable".into())));
+    }
+
+    #[test]
+    fn without_itag_140_the_richest_sized_aac() {
+        let format = |itag, mime: &str, bit_rate, length| yt::Format { itag, url: format!("u{itag}"), mime: mime.into(), bit_rate, length };
+        let stream = |formats: Vec<yt::Format>| yt::Stream { format: formats[0].clone(), formats, expires_in: Duration::ZERO };
+        let picked = aac(&stream(vec![format(251, "audio/webm; codecs=\"opus\"", 160_000, Some(9)), format(139, "audio/mp4", 48_000, Some(3)), format(141, "audio/mp4", 256_000, None)]));
+        assert_eq!(picked, Some(Audio { url: "u139".into(), length: 3 }), "an AAC without a length cannot be ranged");
+        assert_eq!(aac(&stream(vec![format(251, "audio/webm", 160_000, Some(9))])), None);
     }
 
     #[test]
