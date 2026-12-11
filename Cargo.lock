@@ -305,7 +305,7 @@ dependencies = [
 [[package]]
 name = "innertube-music"
 version = "0.1.0"
-source = "git+https://github.com/filipton/innertube-music?rev=9ed619002fd82706cdc1f5d1baf29251ff2eaac6#9ed619002fd82706cdc1f5d1baf29251ff2eaac6"
+source = "git+https://github.com/filipton/innertube-music?rev=72821c685fa1dffb157b2988eae8f20c443ad6cb#72821c685fa1dffb157b2988eae8f20c443ad6cb"
 dependencies = [
  "serde_json",
  "sha1_smol",

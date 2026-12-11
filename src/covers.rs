@@ -11,7 +11,8 @@ use innertube_music as yt;
 
 /// The sizes octo-fiesta fetches an album or song cover at: 640 (`640x640.jpg`, a cover while
 /// browsing) and 1280 (its "large" one, for a download's file and, in some forks, for browsing too).
-pub const COVER_PXS: [u32; 2] = [640, 1280];
+pub const COVER_PXS: [u32; 2] = [640, LARGE];
+pub const LARGE: u32 = 1280;
 
 /// JPEG quality asked of Google's image servers: 80 is about 40% lighter than its 90, alike to the eye.
 const QUALITY: u32 = 80;

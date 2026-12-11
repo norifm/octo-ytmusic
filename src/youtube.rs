@@ -102,9 +102,13 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
 
     /// The kept answer when there is one and nobody is asking for it now.
     pub fn ready(&self, key: &K) -> Option<V> {
+        self.ready_with(key, V::clone)
+    }
+
+    fn ready_with<T>(&self, key: &K, take: impl FnOnce(&V) -> T) -> Option<T> {
         let slot = Arc::clone(self.0.lock().unwrap().get(key)?);
         let slot = slot.try_lock().ok()?;
-        slot.as_ref().filter(|(at, _)| at.elapsed() < KEEP).map(|(_, v)| v.clone())
+        slot.as_ref().filter(|(at, _)| at.elapsed() < KEEP).map(|(_, v)| take(v))
     }
 
     /// The kept answer, None for a key that failed less than [`FAILED_KEPT`] ago; nothing to wait for
@@ -160,6 +164,7 @@ pub struct YouTube<H> {
     firsts: Firsts,
     albums: Kept<String, yt::AlbumPage>,
     artists: Kept<String, yt::ArtistPage>,
+    artist_headers: Kept<String, yt::Artist>,
     playlists: Kept<String, yt::PlaylistPage>,
     playlist_headers: Kept<String, yt::Playlist>,
     /// By artist id, the artist's own channel ([`yt::link`]); by channel id, its artist.
@@ -173,7 +178,7 @@ where
 {
     pub fn new(http: H) -> Arc<Self> {
         let (searches, firsts) = (Kept::new(), Firsts::default());
-        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, firsts, albums: Kept::new(), artists: Kept::new(), playlists: Kept::new(), playlist_headers: Kept::new(), channels: Kept::new(), owners: Kept::new() })
+        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), playlists: Kept::new(), playlist_headers: Kept::new(), channels: Kept::new(), owners: Kept::new() })
     }
 
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
@@ -279,6 +284,14 @@ where
         self.albums.get_or(&id.to_string(), || Ok(run(self.tube.album(&self.http, id))?))
     }
 
+    pub fn artist_header(&self, id: &str) -> Result<yt::Artist, Failure> {
+        let key = id.to_string();
+        if let Some(artist) = self.artists.ready_with(&key, |p| p.artist.clone()) {
+            return Ok(artist);
+        }
+        self.artist_headers.get_or(&key, || Ok(run(self.tube.artist_header(&self.http, id))?))
+    }
+
     pub fn artist(&self, id: &str) -> Result<yt::ArtistPage, Failure> {
         self.artists.get_or(&id.to_string(), || Ok(run(self.tube.artist(&self.http, id))?))
     }
@@ -316,11 +329,6 @@ where
     pub fn audio(&self, video: &str) -> Result<Audio, Failure> {
         let stream = run(self.tube.player(&self.http, video))?;
         aac(&stream).ok_or_else(|| Failure::Refused(format!("no AAC audio for {video}")))
-    }
-
-    /// `audio`'s bytes, asked a part at a time as they are read.
-    pub fn read(&self, audio: Audio) -> Parts<'_, H> {
-        self.read_after(audio, Vec::new(), 0)
     }
 
     /// `first`, then `audio`'s bytes from byte `from` on.
@@ -655,7 +663,7 @@ pub mod tests {
         let yt = YouTube::new(Fake::new(vec![(206, first.clone()), (206, vec![9; 5])]));
         let audio = Audio { url: "https://example.org/a".into(), length };
         let mut all = Vec::new();
-        yt.read(audio).read_to_end(&mut all).unwrap();
+        yt.read_after(audio, Vec::new(), 0).read_to_end(&mut all).unwrap();
         assert_eq!(all.len() as u64, length);
         assert_eq!((&all[..first.len()], &all[first.len()..]), (&first[..], &[9u8; 5][..]));
         let ranges: Vec<String> = yt.http.asked.lock().unwrap().iter().map(|r| r.header("Range").unwrap().to_string()).collect();
@@ -666,7 +674,7 @@ pub mod tests {
     fn a_short_part_is_an_error() {
         let yt = YouTube::new(Fake::new(vec![(206, vec![0; 3])]));
         let audio = Audio { url: "https://example.org/a".into(), length: 10 };
-        assert!(yt.read(audio).read_to_end(&mut Vec::new()).is_err());
+        assert!(yt.read_after(audio, Vec::new(), 0).read_to_end(&mut Vec::new()).is_err());
     }
 
     #[test]

@@ -43,11 +43,15 @@ MUSIC_SERVICE=SquidWTF
 SQUIDWTF_SOURCE=Tidal
 SQUIDWTF_INSTANCE=http://octo-ytmusic:8090
 SQUIDWTF_QUALITY=HIGH
+SQUIDWTF_INSTANCE_TIMEOUT=25
 ```
 
 Without octo-fiesta's Compose file, the same settings are `Subsonic__MusicService=SquidWTF`,
-`SquidWTF__Source=Tidal`, `SquidWTF__Instances__0=http://octo-ytmusic:8090` and
-`SquidWTF__Quality=HIGH`.
+`SquidWTF__Source=Tidal`, `SquidWTF__Instances__0=http://octo-ytmusic:8090`,
+`SquidWTF__Quality=HIGH` and `SquidWTF__InstanceTimeoutSeconds=25`.
+
+The default timeout is 5 seconds. A large playlist can take longer because YouTube sends only
+100 songs per page. The example gives octo-ytmusic 25 seconds to answer.
 
 `SQUIDWTF_QUALITY=HIGH` matches what the server delivers (AAC). octo-fiesta then never takes a
 downloaded song for one below the configured quality, so `AUTO_UPGRADE_QUALITY` never downloads it
@@ -86,7 +90,7 @@ cargo run --release
 | `/artist/?id=`, `/artist/?f=` | The artist page and its albums |
 | `/playlist/?id=` | The playlist page with all its songs |
 | `/track/?id=` | A manifest naming `/audio/<id>` on this server |
-| `/audio/<id>` | YouTube's AAC (128 kbps, in MP4) with the song's cover put in, fetched in 10 MiB ranges |
+| `/audio/<id>` | YouTube's AAC (128 kbps in MP4) with the cover embedded |
 | `https://resources.tidal.com/images/<cover>/<size>.jpg` | The YouTube cover at that size |
 
 The audio is AAC in MP4, as YouTube serves it, so nothing is transcoded and no ffmpeg is needed.
@@ -130,10 +134,11 @@ Every cover the server lists (in a search, on a page) is fetched right away in t
 kept in memory (the latest 64 MB), at both sizes octo-fiesta asks for (640 and 1280), so octo-fiesta's fetch, when a client asks, is answered at once instead
 of waiting on Google. Covers are asked of Google at JPEG quality 80, about 40% lighter than its 90.
 
-Without the alias and the bundle (`COVERS_PORT` unset, or the server outside Docker), covers still
-work for the library: the server puts each song's cover (1200 px) into the file it sends, and
-octo-fiesta keeps a cover that is already in the file when its own fetch fails. Only covers of music
-not downloaded yet stay blank while browsing; artist pictures show either way.
+The server embeds the large cover (1280 px) in the first 64 KiB of audio it reads.
+It sends those bytes immediately, then reads up to 10 MiB per request.
+
+Without the alias and the bundle, octo-fiesta still keeps the embedded cover when its own fetch fails.
+Artist pictures also work. Covers for songs outside the library stay blank while browsing.
 
 ## What it does not do
 

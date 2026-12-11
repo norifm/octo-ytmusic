@@ -7,10 +7,10 @@
 //! longer `moov` moves nothing they point at.
 
 /// `head` (the file's first bytes, its `ftyp` and `moov` among them) with `cover` in its `moov`'s
-/// `udta`, and where in the original file the rest follows on. None when `head` does not hold the
+/// `udta`, retaining all media already read. None when `head` does not hold the
 /// whole `moov`, the file is not fragmented, or the cover is not a JPEG or PNG: the file is then sent
 /// as it is.
-pub fn with_cover(head: &[u8], cover: &[u8]) -> Option<(Vec<u8>, u64)> {
+pub fn with_cover(head: &[u8], cover: &[u8]) -> Option<Vec<u8>> {
     let image_type: u32 = match cover {
         [0xff, 0xd8, ..] => 13,
         [0x89, b'P', b'N', b'G', ..] => 14,
@@ -34,7 +34,8 @@ pub fn with_cover(head: &[u8], cover: &[u8]) -> Option<(Vec<u8>, u64)> {
 
     let mut out = head[..8 + ftyp.1.len()].to_vec();
     out.extend(boxed(b"moov", &body));
-    Some((out, (8 + ftyp.1.len() + 8 + moov.1.len()) as u64))
+    out.extend_from_slice(&head[16 + ftyp.1.len() + moov.1.len()..]);
+    Some(out)
 }
 
 /// `udta` › `meta` › `hdlr` (iTunes metadata) and `ilst` › `covr` › `data`.
@@ -85,9 +86,8 @@ mod tests {
     fn the_cover_goes_into_moov_and_the_rest_follows_unchanged() {
         let original = file(true);
         let moov_end = boxes(&original).take(2).map(|(_, c)| 8 + c.len()).sum::<usize>();
-        let (head, rest_at) = with_cover(&original[..moov_end + 10], JPEG).unwrap();
-        assert_eq!(rest_at, moov_end as u64);
-        let whole = [&head[..], &original[rest_at as usize..]].concat();
+        let head = with_cover(&original[..moov_end + 10], JPEG).unwrap();
+        let whole = [&head[..], &original[moov_end + 10..]].concat();
         let kinds: Vec<[u8; 4]> = boxes(&whole).map(|(k, _)| k).collect();
         assert_eq!(kinds, [*b"ftyp", *b"moov", *b"sidx", *b"moof", *b"mdat"]);
         assert!(whole.ends_with(&original[original.len() - 72..]), "sidx, moof and mdat byte for byte");

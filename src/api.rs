@@ -158,9 +158,6 @@ const ARTIST_PICTURE: &str = "artist:";
 /// The size octo-fiesta fetches an artist's picture at (`750x750.jpg`).
 const ARTIST_PX: u32 = 750;
 
-/// The cover's size in a file.
-const COVER_PX: u32 = 1200;
-
 /// How long a search's song lengths, and its albums' and playlists' song counts, are waited for by
 /// default once it has found them.
 /// How long a search's songs wait for the lengths and albums their rows lack: one more request.
@@ -360,8 +357,7 @@ where
                 data(v)
             }
             Route::Artist(n) => {
-                let page = self.youtube.artist(&self.youtube_id(Kind::Artist, n)?)?;
-                let a = &page.artist;
+                let a = self.youtube.artist_header(&self.youtube_id(Kind::Artist, n)?)?;
                 let cover = a.thumbnail.as_deref().map(|t| json!({ "id": n, "name": a.name, "750": yt::thumbnail_url(t, 750) }));
                 Ok(Answer::Json(200, json!({ "version": "2.0", "artist": self.artist_ref(&a.id, &a.name, a.thumbnail.as_deref()), "cover": cover }).to_string()))
             }
@@ -373,37 +369,37 @@ where
             }
             Route::Audio(n) => {
                 let video = self.youtube_id(Kind::Song, n)?;
-                let audio = self.youtube.audio(&video)?;
-                if let Some((head, rest_at)) = self.cover(n, &video).and_then(|cover| {
-                    let head = self.youtube.head(&audio, HEAD).ok()?;
-                    crate::mp4::with_cover(&head, &cover)
-                }) {
-                    let length = audio.length - rest_at + head.len() as u64;
-                    return Ok(Answer::Audio { length, body: self.youtube.read_after(audio, head, rest_at) });
-                }
-                Ok(Answer::Audio { length: audio.length, body: self.youtube.read(audio) })
+                let thumbnail = self.thumbnails.lock().unwrap().get(&n).cloned();
+                // A listed cover and the first audio range can travel together.
+                let (audio, first, cover) = std::thread::scope(|scope| {
+                    let picture = thumbnail.as_deref().map(|t| scope.spawn(move || self.image(t, covers::LARGE)));
+                    let audio = self.youtube.audio(&video)?;
+                    let first = self.youtube.head(&audio, HEAD)?;
+                    let cover = match picture {
+                        Some(job) => job.join().ok().flatten(),
+                        None => self.youtube.song(&video).ok().and_then(|s| self.image(s.thumbnail.as_deref()?, covers::LARGE)),
+                    };
+                    Ok::<_, Failure>((audio, first, cover))
+                })?;
+                let from = first.len() as u64;
+                let first = cover.and_then(|image| crate::mp4::with_cover(&first, &image)).unwrap_or(first);
+                let length = audio.length - from + first.len() as u64;
+                Ok(Answer::Audio { length, body: self.youtube.read_after(audio, first, from) })
             }
             Route::Image { cover, px } => {
                 let mut base = unhex(&cover).ok_or_else(|| Failure::NotFound(format!("no cover {cover}")))?;
                 if let Some(artist) = base.strip_prefix(ARTIST_PICTURE) {
-                    base = self.youtube.artist(artist)?.artist.thumbnail.ok_or_else(|| Failure::NotFound(format!("no picture of {artist}")))?;
+                    base = self.youtube.artist_header(artist)?.thumbnail.ok_or_else(|| Failure::NotFound(format!("no picture of {artist}")))?;
                 }
-                let url = covers::url(&base, px);
-                if let Some(image) = self.covers.get(&url) {
-                    return Ok(Answer::Image(image.to_vec()));
-                }
-                let image = self.youtube.image(&url).ok_or_else(|| Failure::NotFound(format!("no image for cover {cover}")))?;
-                Ok(Answer::Image(self.covers.keep(&url, image).to_vec()))
+                let image = self.image(&base, px).ok_or_else(|| Failure::NotFound(format!("no image for cover {cover}")))?;
+                Ok(Answer::Image(image.to_vec()))
             }
         }
     }
 
-    /// Song `n`'s cover: its thumbnail as listed, else as its radio queue shows it. None when neither
-    /// comes; the file then goes without.
-    fn cover(&self, n: i64, video: &str) -> Option<Vec<u8>> {
-        let known = self.thumbnails.lock().unwrap().get(&n).cloned();
-        let thumbnail = known.or_else(|| self.youtube.song(video).ok()?.thumbnail)?;
-        self.youtube.image(&covers::url(&thumbnail, COVER_PX))
+    fn image(&self, thumbnail: &str, px: u32) -> Option<Arc<Vec<u8>>> {
+        let url = covers::url(thumbnail, px);
+        self.covers.get(&url).or_else(|| Some(self.covers.keep(&url, self.youtube.image(&url)?)))
     }
 
     /// Thumbnail `base` as a cover id, its cover fetched ahead at the sizes octo-fiesta asks for.
@@ -801,6 +797,17 @@ mod tests {
     }
 
     #[test]
+    fn an_artist_picture_does_not_open_the_video_catalog() {
+        let api = api("artist-header", vec![(200, fixture("artist_channel"))]);
+        let n = api.ids.number(Kind::Artist, "UCchannel");
+        for _ in 0..2 {
+            let artist = ok(&api, "/artist/", &format!("id={n}"));
+            assert!(artist["cover"]["750"].is_string());
+        }
+        assert_eq!(api.youtube.http.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn an_artist_and_its_albums() {
         let api = api("artist", vec![(200, fixture("artist"))]);
         let page = api.youtube.artist("UC_kRDKYrUlrbtrSiyu5Tflg").unwrap();
@@ -815,15 +822,33 @@ mod tests {
     }
 
     #[test]
+    fn playback_reuses_the_large_cover_and_sends_the_first_range() {
+        let api = api("warm", vec![(200, fixture("player")), (206, vec![7; HEAD as usize])]);
+        let n = api.ids.number(Kind::Song, "x");
+        let base = "https://lh3.googleusercontent.com/cover";
+        api.thumbnails.lock().unwrap().insert(n, base.into());
+        api.covers.keep(&covers::url(base, covers::LARGE), vec![0xff, 0xd8, 0xff]);
+        let Answer::Audio { mut body, .. } = api.answer(&format!("/audio/{n}"), "", "fixture:8090") else { panic!("no audio") };
+        // This head has no MP4 boxes. Even when tagging fails, no byte needs a second fetch.
+        let mut first = vec![0; HEAD as usize];
+        body.read_exact(&mut first).unwrap();
+        assert!(first.iter().all(|&b| b == 7));
+        assert_eq!(api.youtube.http.asked.lock().unwrap().len(), 2);
+    }
+
+    #[test]
     fn a_stream_is_the_whole_aac_file() {
         let length = YouTube::new(Fake::new(vec![(200, fixture("player"))])).audio("x").unwrap().length;
         // An unlisted song's cover is looked for in its radio queue; an empty one leaves the file as it is.
-        let api = api("audio", vec![(200, fixture("player")), (200, b"{}".to_vec()), (206, vec![7; length as usize])]);
+        let api = api("audio", vec![(200, fixture("player")), (206, vec![7; HEAD as usize]), (200, b"{}".to_vec()), (206, vec![8; (length - HEAD) as usize])]);
         let n = api.ids.number(Kind::Song, "x");
         let Answer::Audio { length: told, mut body } = api.answer(&format!("/audio/{n}"), "", "fixture:8090") else { panic!("no audio") };
         let mut bytes = Vec::new();
         body.read_to_end(&mut bytes).unwrap();
         assert_eq!((told, bytes.len() as u64), (length, length));
+        assert_eq!(&bytes[HEAD as usize - 1..=HEAD as usize], &[7, 8]);
+        let asked = api.youtube.http.asked.lock().unwrap();
+        assert_eq!(asked[3].header("Range"), Some(format!("bytes={HEAD}-{}", length - 1).as_str()));
     }
 
     #[test]
