@@ -3,6 +3,7 @@
 //! (`Models/SquidWTF/TidalApiResponses.cs`), answered from YouTube Music.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use serde_json::json;
 use crate::covers::{self, Covers};
 use crate::deezer::{better_date, AlbumFacts, Deezer, SongFacts};
 use crate::ids::{Ids, Kind};
-use crate::youtube::{Failure, Parts, YouTube, COUNTED};
+use crate::youtube::{Failure, Kept, YouTube, COUNTED};
 
 /// octo-fiesta announces a song whose quality is lossy as AAC (`TidalQuality.ExpectedFormat`).
 const AUDIO_QUALITY: &str = "HIGH";
@@ -63,11 +64,11 @@ fn route(path: &str, query: &str) -> Option<Route> {
 }
 
 /// What a request is answered with.
-pub enum Answer<'a, H> {
+pub enum Answer<'a> {
     Json(u16, String),
     /// A JPEG cover.
     Image(Vec<u8>),
-    Audio { length: u64, body: Parts<'a, H> },
+    Audio { length: u64, body: Box<dyn Read + Send + 'a> },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -141,6 +142,8 @@ pub struct Api<H> {
     ids: Ids,
     /// Songs whose stream is refused, to try a provider failure.
     failing: HashSet<String>,
+    /// Serialized once, including all tracks. Keep only a few large pages.
+    playlists: Kept<i64, Arc<String>, 4>,
     /// Each song as last listed, for `/info`.
     listed: Mutex<HashMap<i64, Track>>,
     /// Covers kept and fetched ahead.
@@ -174,16 +177,16 @@ pub const COUNT_WAIT: Duration = Duration::ZERO;
 /// How long a search typed out is (in characters) before YouTube's suggestion for it is searched ahead.
 const GUESSED_FROM: usize = 3;
 
-impl<H: yt::Http + Send + Sync + 'static> Api<H>
+impl<H: crate::youtube::Ranges + Send + Sync + 'static> Api<H>
 where
     H::Error: std::fmt::Display,
 {
     pub fn new(youtube: Arc<YouTube<H>>, deezer: Option<Deezer<H>>, covers: Covers, ids: Ids, failing: HashSet<String>) -> Self {
-        Api { youtube, count_wait: COUNT_WAIT, deezer, covers, ids, failing, listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()) }
+        Api { youtube, count_wait: COUNT_WAIT, deezer, covers, ids, failing, playlists: Kept::new(), listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()) }
     }
 
     /// The answer to `path?query`; `host` is the address octo-fiesta reached this server at.
-    pub fn answer(&self, path: &str, query: &str, host: &str) -> Answer<'_, H> {
+    pub fn answer(&self, path: &str, query: &str, host: &str) -> Answer<'_> {
         let Some(route) = route(path, query) else {
             return failure(Failure::NotFound(format!("no route {path}")));
         };
@@ -239,11 +242,16 @@ where
         self.deezer.as_ref().and_then(|d| d.album(artist, &page.album.title, count))
     }
 
-    fn routed(&self, route: Route, host: &str) -> Result<Answer<'_, H>, Failure> {
+    fn routed(&self, route: Route, host: &str) -> Result<Answer<'_>, Failure> {
         let data = |v: serde_json::Value| Ok(Answer::Json(200, json!({ "version": "2.0", "data": v }).to_string()));
         match route {
             Route::SearchSongs(q) => {
-                let songs: Vec<Track> = self.youtube.search_songs(&q, SONGS_WAIT)?.songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect();
+                let first = self.youtube.search_first(&q)?;
+                // Start the first covers while YouTube fills in song lengths.
+                for base in first.songs.iter().filter(|s| downloadable(s)).filter_map(|s| s.thumbnail.as_deref()).take(3) {
+                    self.covers.warm(covers::url(base, covers::LARGE));
+                }
+                let songs: Vec<Track> = self.youtube.search_songs(&q, first, SONGS_WAIT).songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect();
                 data(json!(listing(songs)))
             }
             Route::SearchAlbums(q) => {
@@ -281,11 +289,25 @@ where
                 data(json!({ "playlists": listing(playlists) }))
             }
             Route::Playlist(n) => {
-                let page = self.youtube.playlist(&self.youtube_id(Kind::Playlist, n)?)?;
-                let songs: Vec<&yt::Song> = page.songs.iter().filter(|s| downloadable(s)).collect();
-                let items: Vec<_> = songs.iter().map(|s| json!({ "type": "track", "item": self.track(s, None) })).collect();
-                let playlist = self.playlist_ref(&page.playlist, Some(&songs));
-                Ok(Answer::Json(200, json!({ "version": "2.0", "playlist": playlist, "items": items }).to_string()))
+                #[derive(Serialize)]
+                struct Item {
+                    r#type: &'static str,
+                    item: Track,
+                }
+                #[derive(Serialize)]
+                struct Page {
+                    version: &'static str,
+                    playlist: PlaylistRef,
+                    items: Vec<Item>,
+                }
+                let body = self.playlists.get_or(&n, || {
+                    let page = self.youtube.playlist(&self.youtube_id(Kind::Playlist, n)?)?;
+                    let songs: Vec<_> = page.songs.iter().filter(|s| downloadable(s)).collect();
+                    let playlist = self.playlist_ref(&page.playlist, Some(&songs));
+                    let items = songs.into_iter().map(|s| Item { r#type: "track", item: self.track(s, None) }).collect();
+                    serde_json::to_string(&Page { version: "2.0", playlist, items }).map(Arc::new).map_err(|e| Failure::Upstream(e.to_string()))
+                })?;
+                Ok(Answer::Json(200, (*body).clone()))
             }
             Route::Info(n) => {
                 let known = self.listed.lock().unwrap().get(&n).cloned();
@@ -368,23 +390,29 @@ where
                 Ok(Answer::Json(200, json!({ "version": "2.0", "albums": listing(albums) }).to_string()))
             }
             Route::Audio(n) => {
+                if let Some((length, body)) = self.youtube.replay(n) {
+                    return Ok(Answer::Audio { length, body: Box::new(body) });
+                }
                 let video = self.youtube_id(Kind::Song, n)?;
                 let thumbnail = self.thumbnails.lock().unwrap().get(&n).cloned();
                 // A listed cover and the first audio range can travel together.
-                let (audio, first, cover) = std::thread::scope(|scope| {
+                let (length, rest, first, cover) = std::thread::scope(|scope| {
                     let picture = thumbnail.as_deref().map(|t| scope.spawn(move || self.image(t, covers::LARGE)));
                     let audio = self.youtube.audio(&video)?;
-                    let first = self.youtube.head(&audio, HEAD)?;
+                    let length = audio.length;
+                    let mut rest = self.youtube.parts(audio);
+                    let mut first = vec![0; HEAD.min(length) as usize];
+                    rest.read_exact(&mut first).map_err(|e| Failure::Upstream(e.to_string()))?;
                     let cover = match picture {
                         Some(job) => job.join().ok().flatten(),
                         None => self.youtube.song(&video).ok().and_then(|s| self.image(s.thumbnail.as_deref()?, covers::LARGE)),
                     };
-                    Ok::<_, Failure>((audio, first, cover))
+                    Ok::<_, Failure>((length, rest, first, cover))
                 })?;
                 let from = first.len() as u64;
                 let first = cover.and_then(|image| crate::mp4::with_cover(&first, &image)).unwrap_or(first);
-                let length = audio.length - from + first.len() as u64;
-                Ok(Answer::Audio { length, body: self.youtube.read_after(audio, first, from) })
+                let length = length - from + first.len() as u64;
+                Ok(Answer::Audio { length, body: self.youtube.remember(n, length, Cursor::new(first).chain(rest)) })
             }
             Route::Image { cover, px } => {
                 let mut base = unhex(&cover).ok_or_else(|| Failure::NotFound(format!("no cover {cover}")))?;
@@ -399,7 +427,7 @@ where
 
     fn image(&self, thumbnail: &str, px: u32) -> Option<Arc<Vec<u8>>> {
         let url = covers::url(thumbnail, px);
-        self.covers.get(&url).or_else(|| Some(self.covers.keep(&url, self.youtube.image(&url)?)))
+        self.covers.get_or_fetch(&url, || self.youtube.image(&url))
     }
 
     /// Thumbnail `base` as a cover id, its cover fetched ahead at the sizes octo-fiesta asks for.
@@ -552,7 +580,13 @@ fn manifest(url: &str) -> String {
 /// A thumbnail URL as a cover id. octo-fiesta turns a cover id into
 /// `https://resources.tidal.com/images/<id, dashes as slashes>/<size>.jpg`; hex has no dashes.
 fn hex(url: &str) -> String {
-    url.bytes().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8] = b"0123456789abcdef";
+    let mut id = String::with_capacity(url.len() * 2);
+    for b in url.bytes() {
+        id.push(DIGITS[usize::from(b >> 4)] as char);
+        id.push(DIGITS[usize::from(b & 15)] as char);
+    }
+    id
 }
 
 fn unhex(cover: &str) -> Option<String> {
@@ -562,7 +596,7 @@ fn unhex(cover: &str) -> Option<String> {
 
 /// The status hifi-api answers for `e`, with its `detail` body. octo-fiesta takes a 404 as the
 /// answer and any other error as a broken instance.
-fn failure<'a, H>(e: Failure) -> Answer<'a, H> {
+fn failure<'a>(e: Failure) -> Answer<'a> {
     let (status, detail) = match e {
         Failure::NotFound(d) => (404, d),
         Failure::Refused(d) => (403, d),
@@ -573,8 +607,6 @@ fn failure<'a, H>(e: Failure) -> Answer<'a, H> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
-
     use serde_json::Value;
 
     use super::*;
@@ -591,14 +623,14 @@ mod tests {
         Api::new(YouTube::new(Fake::routed(rest)), None, Covers::new(), Ids::open(scratch(name)).unwrap(), HashSet::new())
     }
 
-    fn json<H>(answer: Answer<'_, H>) -> (u16, Value) {
+    fn json(answer: Answer<'_>) -> (u16, Value) {
         match answer {
             Answer::Json(status, body) => (status, serde_json::from_str(&body).unwrap()),
             _ => panic!("not JSON"),
         }
     }
 
-    fn ok<H: yt::Http + Send + Sync + 'static>(api: &Api<H>, path: &str, query: &str) -> Value
+    fn ok<H: crate::youtube::Ranges + Send + Sync + 'static>(api: &Api<H>, path: &str, query: &str) -> Value
     where
         H::Error: std::fmt::Display,
     {
@@ -768,6 +800,7 @@ mod tests {
         let api = api("playlist", vec![(200, fixture("playlist")), (200, fixture("playlist_more"))]);
         let n = api.ids.number(Kind::Playlist, "VLOLAK5uy_lNVBcjNtiCwq-n95uoxJ-Gd4vsfMkyZNs");
         let v = ok(&api, "/playlist/", &format!("id={n}"));
+        assert_eq!(ok(&api, "/playlist/", &format!("id={n}")), v);
         let items = v["items"].as_array().unwrap();
         assert_eq!(v["playlist"]["uuid"], n.to_string());
         assert_eq!(v["playlist"]["title"], "Top songs");
@@ -840,15 +873,22 @@ mod tests {
     fn a_stream_is_the_whole_aac_file() {
         let length = YouTube::new(Fake::new(vec![(200, fixture("player"))])).audio("x").unwrap().length;
         // An unlisted song's cover is looked for in its radio queue; an empty one leaves the file as it is.
-        let api = api("audio", vec![(200, fixture("player")), (206, vec![7; HEAD as usize]), (200, b"{}".to_vec()), (206, vec![8; (length - HEAD) as usize])]);
+        let mut data = vec![7; HEAD as usize];
+        data.resize(length as usize, 8);
+        let api = api("audio", vec![(200, fixture("player")), (206, data), (200, b"{}".to_vec())]);
         let n = api.ids.number(Kind::Song, "x");
         let Answer::Audio { length: told, mut body } = api.answer(&format!("/audio/{n}"), "", "fixture:8090") else { panic!("no audio") };
         let mut bytes = Vec::new();
         body.read_to_end(&mut bytes).unwrap();
         assert_eq!((told, bytes.len() as u64), (length, length));
         assert_eq!(&bytes[HEAD as usize - 1..=HEAD as usize], &[7, 8]);
+        let Answer::Audio { length: again, mut body } = api.answer(&format!("/audio/{n}"), "", "fixture:8090") else { panic!("no replay") };
+        let mut replay = Vec::new();
+        body.read_to_end(&mut replay).unwrap();
+        assert_eq!((again, replay), (told, bytes));
         let asked = api.youtube.http.asked.lock().unwrap();
-        assert_eq!(asked[3].header("Range"), Some(format!("bytes={HEAD}-{}", length - 1).as_str()));
+        assert_eq!(asked[1].header("Range"), Some(format!("bytes=0-{}", length - 1).as_str()));
+        assert_eq!(asked.len(), 3);
     }
 
     #[test]

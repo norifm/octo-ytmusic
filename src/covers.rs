@@ -1,11 +1,9 @@
-//! YouTube covers, kept in memory and fetched ahead. octo-fiesta fetches a cover only when a client
-//! asks for it, and from a phone that fetch from Google takes about a second; a search or a page shows
-//! dozens. So every cover this server lists is fetched right away in the background, a few at a time,
-//! and octo-fiesta's fetch is answered from memory.
+//! Keep recent YouTube covers and fetch a screenful ahead. Long playlists leave the rest
+//! for direct requests so they cannot fill the work queue for minutes.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use innertube_music as yt;
 
@@ -49,19 +47,22 @@ pub fn square(image: Vec<u8>) -> Vec<u8> {
 /// Fetches an image by URL; None when it does not come.
 pub type Fetch = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
 
+type Picture = Arc<Vec<u8>>;
+type Pending = Arc<OnceLock<Option<Picture>>>;
+
 pub struct Covers {
     kept: Arc<Mutex<Kept>>,
     /// Where URLs to fetch ahead are sent; None fetches nothing ahead.
-    ahead: Option<Sender<String>>,
+    ahead: Option<SyncSender<String>>,
 }
 
 /// The last images by URL, up to [`KEPT_BYTES`] of them, and the URLs being fetched.
 #[derive(Default)]
 struct Kept {
-    images: HashMap<String, Arc<Vec<u8>>>,
+    images: HashMap<String, Picture>,
     order: VecDeque<String>,
     bytes: usize,
-    asked: HashSet<String>,
+    asked: HashMap<String, Pending>,
 }
 
 impl Covers {
@@ -74,7 +75,7 @@ impl Covers {
     /// Covers fetched ahead by `workers` threads with `fetch`.
     pub fn ahead(workers: usize, fetch: Arc<Fetch>) -> Self {
         let kept: Arc<Mutex<Kept>> = Arc::default();
-        let (send, receive) = channel::<String>();
+        let (send, receive) = sync_channel::<String>(64);
         let receive = Arc::new(Mutex::new(receive));
         for _ in 0..workers {
             let (kept, receive, fetch) = (Arc::clone(&kept), Arc::clone(&receive), Arc::clone(&fetch));
@@ -83,10 +84,16 @@ impl Covers {
         Covers { kept, ahead: Some(send) }
     }
 
+    pub fn get_or_fetch(&self, url: &str, fetch: impl FnOnce() -> Option<Vec<u8>>) -> Option<Picture> {
+        load(&self.kept, url, fetch)
+    }
+
+    #[cfg(test)]
     pub fn get(&self, url: &str) -> Option<Arc<Vec<u8>>> {
         self.kept.lock().unwrap().images.get(url).cloned()
     }
 
+    #[cfg(test)]
     pub fn keep(&self, url: &str, image: Vec<u8>) -> Arc<Vec<u8>> {
         self.kept.lock().unwrap().keep(url, image)
     }
@@ -95,11 +102,13 @@ impl Covers {
     pub fn warm(&self, url: String) {
         let Some(ahead) = &self.ahead else { return };
         let mut kept = self.kept.lock().unwrap();
-        if kept.images.contains_key(&url) || !kept.asked.insert(url.clone()) {
+        if kept.images.contains_key(&url) || kept.asked.contains_key(&url) {
             return;
         }
-        drop(kept);
-        let _ = ahead.send(url);
+        kept.asked.insert(url.clone(), Pending::default());
+        if let Err(TrySendError::Full(url) | TrySendError::Disconnected(url)) = ahead.try_send(url) {
+            kept.asked.remove(&url);
+        }
     }
 }
 
@@ -121,15 +130,27 @@ impl Kept {
     }
 }
 
+/// A direct request can start a queued fetch or share the one already on the wire.
+fn load(kept: &Mutex<Kept>, url: &str, fetch: impl FnOnce() -> Option<Vec<u8>>) -> Option<Picture> {
+    let pending = {
+        let mut kept = kept.lock().unwrap();
+        if let Some(image) = kept.images.get(url) {
+            return Some(Arc::clone(image));
+        }
+        Arc::clone(kept.asked.entry(url.to_string()).or_default())
+    };
+    pending.get_or_init(|| {
+        let image = fetch();
+        let mut kept = kept.lock().unwrap();
+        kept.asked.remove(url);
+        image.map(|bytes| kept.keep(url, bytes))
+    }).clone()
+}
+
 fn work(kept: &Mutex<Kept>, receive: &Mutex<Receiver<String>>, fetch: &Fetch) {
     loop {
         let Ok(url) = receive.lock().unwrap().recv() else { return };
-        let image = fetch(&url);
-        let mut kept = kept.lock().unwrap();
-        kept.asked.remove(&url);
-        if let Some(image) = image {
-            kept.keep(&url, image);
-        }
+        load(kept, &url, || fetch(&url));
     }
 }
 
@@ -137,6 +158,29 @@ fn work(kept: &Mutex<Kept>, receive: &Mutex<Receiver<String>>, fetch: &Fetch) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_large_playlist_cannot_queue_all_its_covers() {
+        let (send, receive) = sync_channel(64);
+        let covers = Covers { kept: Arc::default(), ahead: Some(send) };
+        for n in 0..4000 {
+            covers.warm(n.to_string());
+        }
+        assert_eq!(receive.try_iter().count(), 64);
+        covers.warm("3999".into());
+        assert_eq!(receive.try_recv().unwrap(), "3999");
+    }
+
+    #[test]
+    fn opening_a_queued_cover_does_not_fetch_it_twice() {
+        let (send, receive) = sync_channel(2);
+        let covers = Covers { kept: Arc::default(), ahead: Some(send) };
+        covers.warm("a".into());
+        assert_eq!(covers.get_or_fetch("a", || Some(vec![1])).unwrap().as_slice(), &[1]);
+        let kept = Arc::clone(&covers.kept);
+        drop(covers);
+        work(&kept, &Mutex::new(receive), &|_| panic!("already fetched"));
+    }
 
     #[test]
     fn a_warmed_cover_is_kept_once_fetched() {

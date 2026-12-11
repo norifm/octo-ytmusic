@@ -130,12 +130,15 @@ server made on its first start and keeps in `/data`. The service is healthy once
 so octo-fiesta waits for it. Only octo-fiesta's own requests see the alias; nothing else on the
 machine is touched. octo-fiesta also proxies covers to its clients, so clients get them too.
 
-Every cover the server lists (in a search, on a page) is fetched right away in the background and
-kept in memory (the latest 64 MB), at both sizes octo-fiesta asks for (640 and 1280), so octo-fiesta's fetch, when a client asks, is answered at once instead
-of waiting on Google. Covers are asked of Google at JPEG quality 80, about 40% lighter than its 90.
+The server fetches covers in the background at 640 and 1280 pixels. It keeps the latest 64 MB in memory.
+The queue holds up to 64 requests so a long playlist leaves room for other work.
+You can still fetch any cover directly. The server asks Google for JPEG quality 80, about 40% lighter than quality 90.
 
 The server embeds the large cover (1280 px) in the first 64 KiB of audio it reads.
-It sends those bytes immediately, then reads up to 10 MiB per request.
+It sends those bytes immediately and streams the rest from the same response.
+Files over 10 MiB need additional requests.
+For two minutes, you can replay the last complete file up to 10 MiB from memory.
+The server keeps no playback URL.
 
 Without the alias and the bundle, octo-fiesta still keeps the embedded cover when its own fetch fails.
 Artist pictures also work. Covers for songs outside the library stay blank while browsing.

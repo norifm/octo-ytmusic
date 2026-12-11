@@ -93,9 +93,9 @@ const WARM_EVERY: Duration = Duration::from_secs(100);
 type Entry<V> = Arc<Mutex<Option<(Instant, V)>>>;
 
 /// Answers kept by key until they are [`KEEP`] old, and when each key last failed.
-pub struct Kept<K, V>(Mutex<HashMap<K, Entry<V>>>, Mutex<HashMap<K, Instant>>);
+pub struct Kept<K, V, const MAX: usize = { usize::MAX }>(Mutex<HashMap<K, Entry<V>>>, Mutex<HashMap<K, Instant>>);
 
-impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
+impl<K: Eq + Hash + Clone, V: Clone, const MAX: usize> Kept<K, V, MAX> {
     pub fn new() -> Self {
         Kept(Mutex::new(HashMap::new()), Mutex::new(HashMap::new()))
     }
@@ -131,6 +131,17 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
                 map.retain(|_, slot| slot.try_lock().map_or(true, |s| s.as_ref().is_some_and(|(at, _)| at.elapsed() < KEEP)));
                 self.1.lock().unwrap().retain(|_, at| at.elapsed() < FAILED_KEPT);
             }
+            // Evict the oldest idle answer. Concurrent readers may still own a slot.
+            if map.len() >= MAX && !map.contains_key(key) {
+                let oldest = map.iter().filter(|(_, s)| Arc::strong_count(s) == 1)
+                    .min_by_key(|(_, s)| s.lock().unwrap().as_ref().map(|(at, _)| *at)).map(|(k, _)| k.clone());
+                let Some(k) = oldest else {
+                    drop(map);
+                    return ask();
+                };
+                map.remove(&k);
+                self.1.lock().unwrap().remove(&k);
+            }
             Arc::clone(map.entry(key.clone()).or_default())
         };
         let mut slot = slot.lock().unwrap();
@@ -165,7 +176,7 @@ pub struct YouTube<H> {
     albums: Kept<String, yt::AlbumPage>,
     artists: Kept<String, yt::ArtistPage>,
     artist_headers: Kept<String, yt::Artist>,
-    playlists: Kept<String, yt::PlaylistPage>,
+    replay: Mutex<Option<Replay>>,
     playlist_headers: Kept<String, yt::Playlist>,
     /// By artist id, the artist's own channel ([`yt::link`]); by channel id, its artist.
     channels: Kept<String, Option<yt::ArtistPage>>,
@@ -178,7 +189,7 @@ where
 {
     pub fn new(http: H) -> Arc<Self> {
         let (searches, firsts) = (Kept::new(), Firsts::default());
-        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), playlists: Kept::new(), playlist_headers: Kept::new(), channels: Kept::new(), owners: Kept::new() })
+        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), channels: Kept::new(), owners: Kept::new() })
     }
 
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
@@ -192,6 +203,9 @@ where
     /// not opened (they are once it is asked for): most guesses never are, and a search's pages are
     /// most of its work.
     pub fn guess(self: &Arc<Self>, typed: &str) {
+        if self.searches.ready_with(&key(typed), |_| ()).is_some() {
+            return;
+        }
         let Ok(suggested) = run(self.tube.suggestions(&self.http, typed)) else { return };
         if let Some(guess) = suggested.into_iter().next().filter(|g| key(g) != key(typed)) {
             let _ = self.searched_for(&guess, false);
@@ -200,11 +214,13 @@ where
 
     fn searched_for(self: &Arc<Self>, query: &str, ahead: bool) -> Result<yt::SearchResults, Failure> {
         let query = key(query);
-        self.searches.get_or(&query, || {
-            let found = run(self.tube.search_in_parts(&self.http, &query, |first| self.first_found(&query, first, ahead)));
-            self.firsts.came.notify_all();
-            Ok(found?)
-        })
+        let result = self.searches.get_or(&query, || {
+            Ok(run(self.tube.search_in_parts(&self.http, &query, |first| self.first_found(&query, first, ahead)))?)
+        });
+        // Publish the completed search before waking callers waiting for song lengths.
+        let _guard = self.firsts.found.lock().unwrap();
+        self.firsts.came.notify_all();
+        result
     }
 
     /// `query`'s search as soon as its first requests answer: albums and playlists final, some songs
@@ -214,11 +230,14 @@ where
         if let Some(found) = self.searches.ready(query) {
             return Ok(found);
         }
+        if let Some((_, first)) = self.firsts.found.lock().unwrap().get(query).filter(|(at, _)| at.elapsed() < KEEP) {
+            return Ok(first.clone());
+        }
         let (me, q) = (Arc::clone(self), query.to_string());
         let whole = std::thread::spawn(move || me.search(&q));
         let mut found = self.firsts.found.lock().unwrap();
         loop {
-            if let Some((_, first)) = found.get(query) {
+            if let Some((_, first)) = found.get(query).filter(|(at, _)| at.elapsed() < KEEP) {
                 return Ok(first.clone());
             }
             if whole.is_finished() {
@@ -233,22 +252,21 @@ where
     /// part when it has them all; else the whole search, waited for up to `wait`, past which the first
     /// part without the songs that lack them. A song sent without either is kept that way by whoever
     /// asked: shown as 0:00 and without a cover.
-    pub fn search_songs(self: &Arc<Self>, query: &str, wait: Duration) -> Result<yt::SearchResults, Failure> {
-        let mut first = self.search_first(query)?;
+    pub fn search_songs(&self, query: &str, mut first: yt::SearchResults, wait: Duration) -> yt::SearchResults {
         if first.songs.iter().all(complete) {
-            return Ok(first);
+            return first;
         }
         let until = Instant::now() + wait;
         let key = key(query);
         let mut found = self.firsts.found.lock().unwrap();
         loop {
             if let Some(whole) = self.searches.ready(&key) {
-                return Ok(whole);
+                return whole;
             }
             let now = Instant::now();
             if now >= until {
                 first.songs.retain(complete);
-                return Ok(first);
+                return first;
             }
             found = self.firsts.came.wait_timeout(found, (until - now).min(Duration::from_millis(20))).unwrap().0;
         }
@@ -311,7 +329,7 @@ where
 
     /// Playlist `id` (`VL...`) with all its songs.
     pub fn playlist(&self, id: &str) -> Result<yt::PlaylistPage, Failure> {
-        self.playlists.get_or(&id.to_string(), || Ok(run(self.tube.playlist(&self.http, id))?))
+        Ok(run(self.tube.playlist(&self.http, id))?)
     }
 
     /// Playlist `id` as its page's header shows it (its song count): one request.
@@ -331,20 +349,27 @@ where
         aac(&stream).ok_or_else(|| Failure::Refused(format!("no AAC audio for {video}")))
     }
 
-    /// `first`, then `audio`'s bytes from byte `from` on.
-    pub fn read_after(&self, audio: Audio, first: Vec<u8>, from: u64) -> Parts<'_, H> {
-        Parts { http: &self.http, audio, next: from, part: io::Cursor::new(first) }
+    /// Only complete, validated ranges can be replayed. A player URL is never kept.
+    pub fn replay(&self, id: i64) -> Option<(u64, impl Read + Send + 'static)> {
+        let recent = self.replay.lock().unwrap();
+        let file = recent.as_ref().filter(|r| r.id == id && r.at.elapsed() < Duration::from_secs(120))?;
+        Some((file.bytes.0.len() as u64, io::Cursor::new(file.bytes.clone())))
     }
 
-    /// The first `n` bytes of `audio` (all of it when shorter).
-    pub fn head(&self, audio: &Audio, n: u64) -> Result<Vec<u8>, Failure> {
-        let last = n.min(audio.length).saturating_sub(1);
-        let request = yt::Request { url: audio.url.clone(), headers: vec![("Range".into(), format!("bytes=0-{last}"))], body: None };
-        let answer = run(self.http.send(request)).map_err(|e| Failure::Upstream(e.to_string()))?;
-        if answer.status != 206 || answer.body.len() as u64 != last + 1 {
-            return Err(Failure::Upstream(format!("YouTube answered {} with {} of {} bytes", answer.status, answer.body.len(), last + 1)));
+    /// The reader stays open while the first bytes are tagged.
+    pub fn parts(&self, audio: Audio) -> impl Read + Send + '_
+    where
+        H: Ranges,
+    {
+        Parts { http: &self.http, audio, next: 0, part: (Box::new(io::empty()) as Box<dyn Read + Send>).take(0) }
+    }
+
+    /// Keep one small, complete file. A short read or a canceled download never replaces it.
+    pub fn remember<'a>(&'a self, id: i64, length: u64, body: impl Read + Send + 'a) -> Box<dyn Read + Send + 'a> {
+        if length > yt::PART {
+            return Box::new(body);
         }
-        Ok(answer.body)
+        Box::new(Recording { id, cache: &self.replay, length: length as usize, bytes: Vec::with_capacity(length as usize), body })
     }
 
     /// The image at `url`, None when it does not come.
@@ -365,34 +390,87 @@ pub fn image<H: yt::Http>(http: &H, url: &str) -> Option<Vec<u8>> {
     Some(crate::covers::square(image))
 }
 
-/// An audio file read in parts of at most [`yt::PART`] bytes, each one ranged request: YouTube sends a
-/// longer range, or an open one, at about the speed it plays.
-pub struct Parts<'a, H> {
-    http: &'a H,
-    audio: Audio,
-    /// The first byte not asked for yet.
-    next: u64,
-    part: io::Cursor<Vec<u8>>,
+/// Each replay reads the shared file with its own cursor.
+#[derive(Clone)]
+struct FileBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for FileBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
-impl<H: yt::Http> Read for Parts<'_, H>
-where
-    H::Error: std::fmt::Display,
-{
+struct Replay {
+    id: i64,
+    at: Instant,
+    bytes: FileBytes,
+}
+
+struct Recording<'a, R> {
+    id: i64,
+    cache: &'a Mutex<Option<Replay>>,
+    length: usize,
+    bytes: Vec<u8>,
+    body: R,
+}
+
+impl<R: Read> Read for Recording<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.part.position() as usize == self.part.get_ref().len() && self.next < self.audio.length {
-            let last = (self.next + yt::PART).min(self.audio.length) - 1;
-            let range = format!("bytes={}-{last}", self.next);
-            let request = yt::Request { url: self.audio.url.clone(), headers: vec![("Range".into(), range)], body: None };
-            let answer = run(self.http.send(request)).map_err(|e| io::Error::other(e.to_string()))?;
-            let wanted = (last + 1 - self.next) as usize;
-            if answer.status != 206 || answer.body.len() != wanted {
-                return Err(io::Error::other(format!("YouTube answered {} with {} of {wanted} bytes", answer.status, answer.body.len())));
-            }
-            self.next = last + 1;
-            self.part = io::Cursor::new(answer.body);
+        let n = self.body.read(buf)?;
+        self.bytes.extend_from_slice(&buf[..n]);
+        if n > 0 && self.bytes.len() == self.length {
+            let bytes = FileBytes(Arc::new(std::mem::take(&mut self.bytes)));
+            *self.cache.lock().unwrap() = Some(Replay { id: self.id, at: Instant::now(), bytes });
         }
-        self.part.read(buf)
+        Ok(n)
+    }
+}
+
+/// Audio ranges are streamed, unlike the metadata responses read by InnerTube.
+pub trait Ranges: yt::Http {
+    fn range(&self, url: &str, first: u64, last: u64) -> io::Result<Box<dyn Read + Send>>;
+}
+
+impl Ranges for Wire {
+    fn range(&self, url: &str, first: u64, last: u64) -> io::Result<Box<dyn Read + Send>> {
+        let start = Instant::now();
+        let response = self.0.get(url).header("Range", format!("bytes={first}-{last}")).call().map_err(io::Error::other)?;
+        let status = response.status().as_u16();
+        let size = response.headers().get("content-length").and_then(|h| h.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
+        let range = response.headers().get("content-range").and_then(|h| h.to_str().ok());
+        if tracing() {
+            eprintln!("trace audio bytes {first}-{last} headers {} ms {status}", start.elapsed().as_millis());
+        }
+        if status != 206 || size.is_some_and(|n| n != last - first + 1) || range.is_some_and(|r| !r.starts_with(&format!("bytes {first}-{last}/"))) {
+            return Err(io::Error::other(format!("YouTube answered {status} with length {size:?} for bytes {first}-{last}")));
+        }
+        Ok(Box::new(response.into_body().into_reader()))
+    }
+}
+
+/// Keep each range under YouTube's throttling threshold. A typical track needs just one.
+struct Parts<'a, H> {
+    http: &'a H,
+    audio: Audio,
+    next: u64,
+    part: io::Take<Box<dyn Read + Send>>,
+}
+
+impl<H: Ranges> Read for Parts<'_, H> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.next == self.audio.length {
+            return Ok(0);
+        }
+        if self.part.limit() == 0 {
+            let size = yt::PART.min(self.audio.length - self.next);
+            self.part = self.http.range(&self.audio.url, self.next, self.next + size - 1)?.take(size);
+        }
+        let n = self.part.read(buf)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short YouTube audio range"));
+        }
+        self.next += n as u64;
+        Ok(n)
     }
 }
 
@@ -615,6 +693,17 @@ pub mod tests {
         }
     }
 
+    impl Ranges for Fake {
+        fn range(&self, url: &str, first: u64, last: u64) -> io::Result<Box<dyn Read + Send>> {
+            let request = yt::Request { url: url.into(), headers: vec![("Range".into(), format!("bytes={first}-{last}"))], body: None };
+            let answer = run(yt::Http::send(self, request)).map_err(io::Error::other)?;
+            if answer.status != 206 {
+                return Err(io::Error::other(answer.status.to_string()));
+            }
+            Ok(Box::new(io::Cursor::new(answer.body)))
+        }
+    }
+
     impl yt::Http for Fake {
         type Error = String;
 
@@ -657,24 +746,63 @@ pub mod tests {
     }
 
     #[test]
+    fn only_the_requested_audio_range_is_accepted() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/audio", server.server_addr());
+        let wire = Wire::quick(Duration::from_secs(3));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for (status, range) in [(403, "bytes 0-2/6"), (206, "bytes 3-5/6"), (206, "bytes 0-2/6")] {
+                    let request = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                    let header = tiny_http::Header::from_bytes("Content-Range", range).unwrap();
+                    request.respond(tiny_http::Response::from_data(vec![1, 2, 3]).with_header(header).with_status_code(status)).unwrap();
+                }
+            });
+            assert!(wire.range(&url, 0, 2).is_err());
+            assert!(wire.range(&url, 0, 2).is_err());
+            let mut got = Vec::new();
+            wire.range(&url, 0, 2).unwrap().read_to_end(&mut got).unwrap();
+            assert_eq!(got, [1, 2, 3]);
+        });
+    }
+
+    #[test]
     fn a_file_is_read_in_ranged_parts() {
         let length = yt::PART + 5;
         let first: Vec<u8> = (0..yt::PART).map(|i| i as u8).collect();
         let yt = YouTube::new(Fake::new(vec![(206, first.clone()), (206, vec![9; 5])]));
         let audio = Audio { url: "https://example.org/a".into(), length };
         let mut all = Vec::new();
-        yt.read_after(audio, Vec::new(), 0).read_to_end(&mut all).unwrap();
+        yt.remember(1, audio.length, yt.parts(audio)).read_to_end(&mut all).unwrap();
         assert_eq!(all.len() as u64, length);
+        assert!(yt.replay(1).is_none(), "multiple ranges exceed the budget");
         assert_eq!((&all[..first.len()], &all[first.len()..]), (&first[..], &[9u8; 5][..]));
         let ranges: Vec<String> = yt.http.asked.lock().unwrap().iter().map(|r| r.header("Range").unwrap().to_string()).collect();
         assert_eq!(ranges, [format!("bytes=0-{}", yt::PART - 1), format!("bytes={}-{}", yt::PART, yt::PART + 4)]);
     }
 
     #[test]
+    fn replay_expires_and_never_crosses_tracks() {
+        let yt = YouTube::new(Fake::new(vec![]));
+        let mut reader = yt.remember(1, 3, io::Cursor::new([1, 2, 3]));
+        reader.read_exact(&mut [0]).unwrap();
+        assert!(yt.replay(1).is_none());
+        reader.read_to_end(&mut vec![]).unwrap();
+        assert!(yt.replay(2).is_none());
+        let (size, mut read) = yt.replay(1).unwrap();
+        let mut bytes = vec![];
+        read.read_to_end(&mut bytes).unwrap();
+        assert_eq!((size, bytes), (3, vec![1, 2, 3]));
+        yt.replay.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(121);
+        assert!(yt.replay(1).is_none());
+    }
+
+    #[test]
     fn a_short_part_is_an_error() {
         let yt = YouTube::new(Fake::new(vec![(206, vec![0; 3])]));
         let audio = Audio { url: "https://example.org/a".into(), length: 10 };
-        assert!(yt.read_after(audio, Vec::new(), 0).read_to_end(&mut Vec::new()).is_err());
+        assert!(yt.remember(1, audio.length, yt.parts(audio)).read_to_end(&mut Vec::new()).is_err());
+        assert!(yt.replay(1).is_none());
     }
 
     #[test]
@@ -709,10 +837,10 @@ pub mod tests {
         let yt = YouTube::new(Fake { queue_held: Mutex::new(Some(held)), ..Fake::routed(Vec::new()) });
         let first = yt.search_first("daft punk").unwrap();
         assert!(!first.songs.iter().all(complete), "the fixture's first part lacks some");
-        let soon = yt.search_songs("daft punk", Duration::from_millis(30)).unwrap();
+        let soon = yt.search_songs("daft punk", first.clone(), Duration::from_millis(30));
         assert!(!soon.songs.is_empty() && soon.songs.iter().all(complete), "past the wait, only the songs that have them");
         go.send(()).unwrap();
-        let whole = yt.search_songs("daft punk", Duration::from_secs(5)).unwrap();
+        let whole = yt.search_songs("daft punk", first.clone(), Duration::from_secs(5));
         assert_eq!(whole.songs.len(), first.songs.len(), "the whole search, every song");
     }
 
@@ -745,7 +873,9 @@ pub mod tests {
         assert!(yt.searches.ready(&key("Pink  Floyd")).is_some(), "found at once, whatever its case and spacing");
         assert_eq!(yt.http.searches(), 4);
         assert!(!yt.http.asked.lock().unwrap().iter().any(|r| r.url.contains("/v1/browse")), "its albums and playlists not opened");
+        let sent = yt.http.asked.lock().unwrap().len();
         yt.guess("pink floyd");
+        assert_eq!(yt.http.asked.lock().unwrap().len(), sent, "a kept search needs no suggestion");
         assert_eq!(yt.http.searches(), 4, "a suggestion already typed is not searched again");
     }
 
@@ -758,6 +888,14 @@ pub mod tests {
             }
         });
         assert_eq!(yt.http.searches(), 4, "one search asked");
+    }
+
+    #[test]
+    fn large_pages_leave_room_for_newer_ones() {
+        let pages: Kept<i64, u8, 1> = Kept::new();
+        pages.get_or(&1, || Ok(1)).unwrap();
+        pages.get_or(&2, || Ok(2)).unwrap();
+        assert_eq!((pages.ready(&1), pages.ready(&2)), (None, Some(2)));
     }
 
     #[test]
