@@ -9,14 +9,15 @@ use std::sync::{Arc, Mutex};
 
 use innertube_music as yt;
 
-/// The size octo-fiesta fetches a cover at for browsing (`640x640.jpg`); a download's is 1280.
-pub const BROWSE_PX: u32 = 640;
+/// The sizes octo-fiesta fetches an album or song cover at: 640 (`640x640.jpg`, a cover while
+/// browsing) and 1280 (its "large" one, for a download's file and, in some forks, for browsing too).
+pub const COVER_PXS: [u32; 2] = [640, 1280];
 
 /// JPEG quality asked of Google's image servers: 80 is about 40% lighter than its 90, alike to the eye.
 const QUALITY: u32 = 80;
 
-/// About 80 KB each at 640 px: some 40 MB.
-const KEPT: usize = 500;
+/// The most bytes of images kept: some 250 covers at both sizes.
+const KEPT_BYTES: usize = 64 * 1024 * 1024;
 
 /// The URL of thumbnail `base` at `px` square, as light as looks the same.
 pub fn url(base: &str, px: u32) -> String {
@@ -32,11 +33,12 @@ pub struct Covers {
     ahead: Option<Sender<String>>,
 }
 
-/// The last [`KEPT`] images by URL, and the URLs being fetched.
+/// The last images by URL, up to [`KEPT_BYTES`] of them, and the URLs being fetched.
 #[derive(Default)]
 struct Kept {
     images: HashMap<String, Arc<Vec<u8>>>,
     order: VecDeque<String>,
+    bytes: usize,
     asked: HashSet<String>,
 }
 
@@ -82,12 +84,15 @@ impl Covers {
 impl Kept {
     fn keep(&mut self, url: &str, image: Vec<u8>) -> Arc<Vec<u8>> {
         let image = Arc::new(image);
-        if self.images.insert(url.to_string(), Arc::clone(&image)).is_none() {
-            self.order.push_back(url.to_string());
+        self.bytes += image.len();
+        match self.images.insert(url.to_string(), Arc::clone(&image)) {
+            Some(old) => self.bytes -= old.len(),
+            None => self.order.push_back(url.to_string()),
         }
-        while self.order.len() > KEPT {
-            if let Some(old) = self.order.pop_front() {
-                self.images.remove(&old);
+        while self.bytes > KEPT_BYTES {
+            let Some(oldest) = self.order.pop_front() else { break };
+            if let Some(old) = self.images.remove(&oldest) {
+                self.bytes -= old.len();
             }
         }
         image
@@ -134,10 +139,11 @@ mod tests {
     #[test]
     fn the_oldest_are_let_go() {
         let covers = Covers::new();
-        for i in 0..=KEPT {
-            covers.keep(&i.to_string(), vec![0]);
+        let quarter = KEPT_BYTES / 4;
+        for i in 0..5 {
+            covers.keep(&i.to_string(), vec![0; quarter]);
         }
-        assert!(covers.get("0").is_none() && covers.get("1").is_some() && covers.get(&KEPT.to_string()).is_some());
+        assert!(covers.get("0").is_none() && covers.get("1").is_some() && covers.get("4").is_some(), "the oldest let go past the bound");
         covers.warm("x".into());
         assert!(covers.get("x").is_none(), "without workers nothing is fetched ahead");
     }

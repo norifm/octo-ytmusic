@@ -126,7 +126,7 @@ so octo-fiesta waits for it. Only octo-fiesta's own requests see the alias; noth
 machine is touched. octo-fiesta also proxies covers to its clients, so clients get them too.
 
 Every cover the server lists (in a search, on a page) is fetched right away in the background and
-kept in memory (the last 500), so octo-fiesta's fetch, when a client asks, is answered at once instead
+kept in memory (the latest 64 MB), at both sizes octo-fiesta asks for (640 and 1280), so octo-fiesta's fetch, when a client asks, is answered at once instead
 of waiting on Google. Covers are asked of Google at JPEG quality 80, about 40% lighter than its 90.
 
 Without the alias and the bundle (`COVERS_PORT` unset, or the server outside Docker), covers still

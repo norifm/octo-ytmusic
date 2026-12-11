@@ -310,9 +310,11 @@ where
         self.youtube.image(&covers::url(&thumbnail, COVER_PX))
     }
 
-    /// Thumbnail `base` as a cover id, its cover fetched ahead at the `px` octo-fiesta will ask for.
-    fn cover_id(&self, base: &str, px: u32) -> String {
-        self.covers.warm(covers::url(base, px));
+    /// Thumbnail `base` as a cover id, its cover fetched ahead at the sizes octo-fiesta asks for.
+    fn cover_id(&self, base: &str, pxs: &[u32]) -> String {
+        for px in pxs {
+            self.covers.warm(covers::url(base, *px));
+        }
         hex(base)
     }
 
@@ -321,7 +323,7 @@ where
     }
 
     fn artist_ref(&self, id: &str, name: &str, thumbnail: Option<&str>) -> ArtistRef {
-        ArtistRef { id: self.ids.number(Kind::Artist, id), name: name.to_string(), picture: thumbnail.map(|t| self.cover_id(t, ARTIST_PX)) }
+        ArtistRef { id: self.ids.number(Kind::Artist, id), name: name.to_string(), picture: thumbnail.map(|t| self.cover_id(t, &[ARTIST_PX])) }
     }
 
     fn artists(&self, links: &[yt::ArtistLink]) -> Vec<ArtistRef> {
@@ -330,7 +332,7 @@ where
 
     /// Playlist `p`, counted from `songs` once they are known, else from its header.
     fn playlist_ref(&self, p: &yt::Playlist, songs: Option<&[&yt::Song]>) -> PlaylistRef {
-        let image = p.thumbnail.as_deref().map(|t| self.cover_id(t, covers::BROWSE_PX));
+        let image = p.thumbnail.as_deref().map(|t| self.cover_id(t, &covers::COVER_PXS));
         PlaylistRef {
             uuid: self.ids.number(Kind::Playlist, &p.id).to_string(),
             title: p.title.clone(),
@@ -347,7 +349,7 @@ where
         AlbumRef {
             id: self.ids.number(Kind::Album, &a.id),
             title: a.title.clone(),
-            cover: a.thumbnail.as_deref().map(|t| self.cover_id(t, covers::BROWSE_PX)),
+            cover: a.thumbnail.as_deref().map(|t| self.cover_id(t, &covers::COVER_PXS)),
             number_of_tracks: tracks,
             release_date: (a.year > 0).then(|| a.year.to_string()),
             kind: a.release_type.as_ref().map(|t| t.to_uppercase()),
@@ -364,7 +366,7 @@ where
             s.album.as_ref().map(|link| AlbumRef {
                 id: self.ids.number(Kind::Album, &link.id),
                 title: link.name.clone(),
-                cover: s.thumbnail.as_deref().map(|t| self.cover_id(t, covers::BROWSE_PX)),
+                cover: s.thumbnail.as_deref().map(|t| self.cover_id(t, &covers::COVER_PXS)),
                 number_of_tracks: 0,
                 release_date: (s.year > 0).then(|| s.year.to_string()),
                 kind: None,
