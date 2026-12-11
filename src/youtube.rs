@@ -66,6 +66,16 @@ fn complete(s: &yt::Song) -> bool {
     s.duration > 0 && (s.video || s.album.is_some())
 }
 
+/// `title`'s words, lowercased, each between spaces: one title's words are found in another's whole.
+fn words(title: &str) -> String {
+    let mut out = String::from(" ");
+    for w in title.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        out.push_str(&w.to_lowercase());
+        out.push(' ');
+    }
+    out
+}
+
 /// The search `query` stands for: YouTube finds the same whatever its case and spacing.
 fn key(query: &str) -> String {
     query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
@@ -277,6 +287,22 @@ where
 
     pub fn artist(&self, id: &str) -> Result<yt::ArtistPage, Failure> {
         self.artists.get_or(&id.to_string(), || Ok(run(self.tube.artist(&self.http, id))?))
+    }
+
+    /// The channel whose videos are `page`'s artist's too: one of the same name (any case) that a
+    /// search of the name finds, among whose videos is one titled with one of the artist's releases.
+    /// A name alone could be anyone's; a channel would have to copy a release's title as well.
+    pub fn channel_of(self: &Arc<Self>, page: &yt::ArtistPage) -> Option<yt::ArtistPage> {
+        let releases: Vec<String> = page.albums.iter().map(|a| words(&a.title)).filter(|t| t.len() >= 6).collect();
+        if releases.is_empty() {
+            return None;
+        }
+        let name = page.artist.name.to_lowercase();
+        let found = self.search_first(&page.artist.name).ok()?;
+        let named = found.artists.iter().filter(|a| a.id != page.artist.id && a.name.to_lowercase() == name);
+        named.take(2).filter_map(|a| self.artist(&a.id).ok()).find(|channel| {
+            channel.albums.is_empty() && channel.top_songs.iter().any(|s| s.album.is_none() && releases.iter().any(|r| words(&s.title).contains(r.as_str())))
+        })
     }
 
     /// Playlist `id` (`VL...`) with all its songs.
@@ -663,6 +689,12 @@ pub mod tests {
         go.send(()).unwrap();
         let whole = yt.search_songs("daft punk", Duration::from_secs(5)).unwrap();
         assert_eq!(whole.songs.len(), first.songs.len(), "the whole search, every song");
+    }
+
+    #[test]
+    fn a_title_is_found_in_another_by_whole_words() {
+        assert!(words("Jutes - Kill or be Killed (MAPHRA Vocal Cover)").contains(&words("Kill or be Killed")));
+        assert!(!words("Doomed (Live)").contains(&words("Doom")));
     }
 
     #[test]

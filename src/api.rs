@@ -166,6 +166,12 @@ const COVER_PX: u32 = 1200;
 /// How long a search's songs wait for the lengths and albums their rows lack: one more request.
 const SONGS_WAIT: Duration = Duration::from_secs(3);
 
+/// What an album number stands for when it is a video's own release: this, then the video's id.
+const VIDEO: &str = "video:";
+
+/// The release type of a video's own release.
+const VIDEO_RELEASE: &str = "YouTube";
+
 pub const COUNT_WAIT: Duration = Duration::ZERO;
 
 /// How long a search typed out is (in characters) before YouTube's suggestion for it is searched ahead.
@@ -312,7 +318,22 @@ where
                 }))
             }
             Route::Album(n) => {
-                let page = self.youtube.album(&self.youtube_id(Kind::Album, n)?)?;
+                let id = self.youtube_id(Kind::Album, n)?;
+                if let Some(video) = id.strip_prefix(VIDEO) {
+                    let listed = self.listed.lock().unwrap().get(&self.ids.number(Kind::Song, video)).cloned();
+                    if let Some(track) = listed.filter(|t| t.album.as_ref().is_some_and(|a| a.id == n)) {
+                        let mut v = json!(track.album);
+                        v["items"] = json!([{ "type": "track", "item": track }]);
+                        return data(v);
+                    }
+                    let song = self.youtube.song(video)?;
+                    let album = self.video_release(&song, &self.artists(&song.artists));
+                    let track = self.track(&song, Some(&album));
+                    let mut v = json!(album);
+                    v["items"] = json!([{ "type": "track", "item": track }]);
+                    return data(v);
+                }
+                let page = self.youtube.album(&id)?;
                 let songs: Vec<&yt::Song> = page.songs.iter().filter(|s| downloadable(s)).collect();
                 let mut album = self.album_ref(&page.album, songs.len());
                 let facts = self.album_facts(&page, songs.len());
@@ -339,7 +360,8 @@ where
             }
             Route::ArtistAlbums(n) => {
                 let page = self.youtube.artist(&self.youtube_id(Kind::Artist, n)?)?;
-                let albums: Vec<AlbumRef> = page.albums.iter().map(|a| self.album_ref(a, 0)).collect();
+                let mut albums: Vec<AlbumRef> = page.albums.iter().map(|a| self.album_ref(a, 0)).collect();
+                albums.extend(self.video_releases(&page));
                 Ok(Answer::Json(200, json!({ "version": "2.0", "albums": listing(albums) }).to_string()))
             }
             Route::Audio(n) => {
@@ -411,6 +433,35 @@ where
         }
     }
 
+    /// Song `s`, which no album lists (a video, an upload), as its own one-song release of type
+    /// [`VIDEO_RELEASE`]: the only way a Tidal track carries a cover.
+    fn video_release(&self, s: &yt::Song, artists: &[ArtistRef]) -> AlbumRef {
+        AlbumRef {
+            id: self.ids.number(Kind::Album, &format!("{VIDEO}{}", s.video_id)),
+            title: s.title.clone(),
+            cover: s.thumbnail.as_deref().map(|t| self.cover_id(t, &covers::COVER_PXS)),
+            number_of_tracks: 1,
+            release_date: (s.year > 0).then(|| s.year.to_string()),
+            kind: Some(VIDEO_RELEASE.to_string()),
+            upc: None,
+            artist: artists.first().cloned(),
+            artists: artists.to_vec(),
+        }
+    }
+
+    /// The videos of `page` (a channel's, or those of the channel that is its artist's too, see
+    /// [`YouTube::channel_of`]) as one-song releases.
+    fn video_releases(&self, page: &yt::ArtistPage) -> Vec<AlbumRef> {
+        // An artist's own top songs may be its music videos, already among its releases.
+        let channel = if page.albums.is_empty() { None } else { self.youtube.channel_of(page) };
+        let songs = match &channel {
+            Some(c) => &c.top_songs,
+            None if page.albums.is_empty() => &page.top_songs,
+            None => return Vec::new(),
+        };
+        songs.iter().filter(|s| s.album.is_none() && downloadable(s)).map(|s| self.video_release(s, &self.artists(&s.artists))).collect()
+    }
+
     fn album_ref(&self, a: &yt::Album, tracks: usize) -> AlbumRef {
         let artists = self.artists(&a.artists);
         AlbumRef {
@@ -430,7 +481,8 @@ where
     fn track(&self, s: &yt::Song, album: Option<&AlbumRef>) -> Track {
         let artists = self.artists(&s.artists);
         let album = album.cloned().or_else(|| {
-            s.album.as_ref().map(|link| AlbumRef {
+            let Some(link) = s.album.as_ref() else { return Some(self.video_release(s, &artists)) };
+            Some(AlbumRef {
                 id: self.ids.number(Kind::Album, &link.id),
                 title: link.name.clone(),
                 cover: s.thumbnail.as_deref().map(|t| self.cover_id(t, &covers::COVER_PXS)),
@@ -550,6 +602,23 @@ mod tests {
         let (status, v) = json(api.answer(path, query, "fixture:8090"));
         assert_eq!(status, 200, "{path}?{query}: {v}");
         v
+    }
+
+    #[test]
+    fn a_video_is_its_own_release_with_its_thumbnail_as_cover() {
+        let api = routed_api("video-release", Vec::new());
+        let found = ok(&api, "/search/", "s=daft%20punk");
+        let items = found["data"]["items"].as_array().unwrap();
+        let video = items.iter().find(|t| t["title"] == "Daft Punk — Fresh (Extended)").unwrap();
+        let album = &video["album"];
+        assert_eq!(album["type"], VIDEO_RELEASE);
+        assert_eq!(album["numberOfTracks"], 1);
+        assert_eq!(album["title"], video["title"]);
+        assert!(album["cover"].is_string(), "a cover");
+        let opened = ok(&api, "/album/", &format!("id={}", album["id"]));
+        assert_eq!(opened["data"]["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(opened["data"]["items"][0]["item"]["id"], video["id"]);
+        assert_eq!(opened["data"]["cover"], album["cover"]);
     }
 
     #[test]
