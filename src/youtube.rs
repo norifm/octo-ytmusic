@@ -14,6 +14,9 @@ use innertube_music as yt;
 /// How long an answer is reused.
 const KEEP: Duration = Duration::from_secs(600);
 
+/// How many answers a [`Kept`] holds before those past their time are let go.
+const PRUNE_AT: usize = 256;
+
 /// How long a failure is not waited for again.
 const FAILED_KEPT: Duration = Duration::from_secs(60);
 
@@ -111,7 +114,15 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
     /// The kept answer, else `ask`'s. A key is locked while it is asked: octo-fiesta asks for a
     /// search's songs, albums and artists at once, and they wait for one search instead of making three.
     pub fn get_or(&self, key: &K, ask: impl FnOnce() -> Result<V, Failure>) -> Result<V, Failure> {
-        let slot = Arc::clone(self.0.lock().unwrap().entry(key.clone()).or_default());
+        let slot = {
+            let mut map = self.0.lock().unwrap();
+            // Answers past their time are let go once the map has grown, unless being asked for.
+            if map.len() >= PRUNE_AT && !map.contains_key(key) {
+                map.retain(|_, slot| slot.try_lock().map_or(true, |s| s.as_ref().is_some_and(|(at, _)| at.elapsed() < KEEP)));
+                self.1.lock().unwrap().retain(|_, at| at.elapsed() < FAILED_KEPT);
+            }
+            Arc::clone(map.entry(key.clone()).or_default())
+        };
         let mut slot = slot.lock().unwrap();
         if let Some((at, v)) = &*slot {
             if at.elapsed() < KEEP {
@@ -159,23 +170,24 @@ where
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
     /// playlists are opened, each on a thread of its own, while the rest is asked for.
     pub fn search(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
-        self.searched_for(query)
+        self.searched_for(query, true)
     }
 
     /// Searches YouTube Music's first suggestion for `typed` (the search being typed) ahead, unless
-    /// it is what was typed: once it is typed out, it is found at once, its albums and playlists
-    /// counted.
+    /// it is what was typed: once it is typed out, it is found at once. Its albums and playlists are
+    /// not opened (they are once it is asked for): most guesses never are, and a search's pages are
+    /// most of its work.
     pub fn guess(self: &Arc<Self>, typed: &str) {
         let Ok(suggested) = run(self.tube.suggestions(&self.http, typed)) else { return };
         if let Some(guess) = suggested.into_iter().next().filter(|g| key(g) != key(typed)) {
-            let _ = self.searched_for(&guess);
+            let _ = self.searched_for(&guess, false);
         }
     }
 
-    fn searched_for(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
+    fn searched_for(self: &Arc<Self>, query: &str, ahead: bool) -> Result<yt::SearchResults, Failure> {
         let query = key(query);
         self.searches.get_or(&query, || {
-            let found = run(self.tube.search_in_parts(&self.http, &query, |first| self.first_found(&query, first)));
+            let found = run(self.tube.search_in_parts(&self.http, &query, |first| self.first_found(&query, first, ahead)));
             self.firsts.came.notify_all();
             Ok(found?)
         })
@@ -221,12 +233,12 @@ where
         }
     }
 
-    fn first_found(self: &Arc<Self>, query: &str, first: &yt::SearchResults) {
-        for a in first.albums.iter().take(COUNTED) {
+    fn first_found(self: &Arc<Self>, query: &str, first: &yt::SearchResults, ahead: bool) {
+        for a in first.albums.iter().take(COUNTED).filter(|_| ahead) {
             let (me, id) = (Arc::clone(self), a.id.clone());
             std::thread::spawn(move || me.album(&id));
         }
-        for p in first.playlists.iter().take(COUNTED) {
+        for p in first.playlists.iter().take(COUNTED).filter(|_| ahead) {
             let (me, id) = (Arc::clone(self), p.id.clone());
             std::thread::spawn(move || me.playlist_header(&id));
         }
@@ -634,6 +646,7 @@ pub mod tests {
         yt.guess("pink flo");
         assert!(yt.searches.ready(&key("Pink  Floyd")).is_some(), "found at once, whatever its case and spacing");
         assert_eq!(yt.http.searches(), 4);
+        assert!(!yt.http.asked.lock().unwrap().iter().any(|r| r.url.contains("/v1/browse")), "its albums and playlists not opened");
         yt.guess("pink floyd");
         assert_eq!(yt.http.searches(), 4, "a suggestion already typed is not searched again");
     }
