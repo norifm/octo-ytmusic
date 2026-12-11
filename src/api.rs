@@ -10,6 +10,7 @@ use innertube_music as yt;
 use serde::Serialize;
 use serde_json::json;
 
+use crate::covers::{self, Covers};
 use crate::deezer::{better_date, Deezer, SongFacts};
 use crate::ids::{Ids, Kind};
 use crate::youtube::{Failure, Parts, YouTube};
@@ -139,6 +140,8 @@ pub struct Api<H> {
     failing: HashSet<String>,
     /// Each song as last listed, for `/info`.
     listed: Mutex<HashMap<i64, Track>>,
+    /// Covers kept and fetched ahead.
+    covers: Covers,
     /// Each song's thumbnail as last listed, to put in its file.
     thumbnails: Mutex<HashMap<i64, String>>,
 }
@@ -149,6 +152,9 @@ const HEAD: u64 = 64 * 1024;
 /// How many of a search's albums, and of its playlists, are opened for their song count.
 const COUNTED: usize = 10;
 
+/// The size octo-fiesta fetches an artist's picture at (`750x750.jpg`).
+const ARTIST_PX: u32 = 750;
+
 /// The cover's size in a file.
 const COVER_PX: u32 = 1200;
 
@@ -156,8 +162,8 @@ impl<H: yt::Http + Sync> Api<H>
 where
     H::Error: std::fmt::Display,
 {
-    pub fn new(youtube: YouTube<H>, deezer: Option<Deezer<H>>, ids: Ids, failing: HashSet<String>) -> Self {
-        Api { youtube, deezer, ids, failing, listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()) }
+    pub fn new(youtube: YouTube<H>, deezer: Option<Deezer<H>>, covers: Covers, ids: Ids, failing: HashSet<String>) -> Self {
+        Api { youtube, deezer, covers, ids, failing, listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()) }
     }
 
     /// The answer to `path?query`; `host` is the address octo-fiesta reached this server at.
@@ -286,8 +292,12 @@ where
             }
             Route::Image { cover, px } => {
                 let base = unhex(&cover).ok_or_else(|| Failure::NotFound(format!("no cover {cover}")))?;
-                let image = self.youtube.image(&yt::thumbnail_url(&base, px)).ok_or_else(|| Failure::NotFound(format!("no image for cover {cover}")))?;
-                Ok(Answer::Image(image))
+                let url = covers::url(&base, px);
+                if let Some(image) = self.covers.get(&url) {
+                    return Ok(Answer::Image(image.to_vec()));
+                }
+                let image = self.youtube.image(&url).ok_or_else(|| Failure::NotFound(format!("no image for cover {cover}")))?;
+                Ok(Answer::Image(self.covers.keep(&url, image).to_vec()))
             }
         }
     }
@@ -297,7 +307,13 @@ where
     fn cover(&self, n: i64, video: &str) -> Option<Vec<u8>> {
         let known = self.thumbnails.lock().unwrap().get(&n).cloned();
         let thumbnail = known.or_else(|| self.youtube.song(video).ok()?.thumbnail)?;
-        self.youtube.image(&yt::thumbnail_url(&thumbnail, COVER_PX))
+        self.youtube.image(&covers::url(&thumbnail, COVER_PX))
+    }
+
+    /// Thumbnail `base` as a cover id, its cover fetched ahead at the `px` octo-fiesta will ask for.
+    fn cover_id(&self, base: &str, px: u32) -> String {
+        self.covers.warm(covers::url(base, px));
+        hex(base)
     }
 
     fn youtube_id(&self, kind: Kind, number: i64) -> Result<String, Failure> {
@@ -305,7 +321,7 @@ where
     }
 
     fn artist_ref(&self, id: &str, name: &str, thumbnail: Option<&str>) -> ArtistRef {
-        ArtistRef { id: self.ids.number(Kind::Artist, id), name: name.to_string(), picture: thumbnail.map(hex) }
+        ArtistRef { id: self.ids.number(Kind::Artist, id), name: name.to_string(), picture: thumbnail.map(|t| self.cover_id(t, ARTIST_PX)) }
     }
 
     fn artists(&self, links: &[yt::ArtistLink]) -> Vec<ArtistRef> {
@@ -314,7 +330,7 @@ where
 
     /// Playlist `p`, counted from `songs` once they are known, else from its header.
     fn playlist_ref(&self, p: &yt::Playlist, songs: Option<&[&yt::Song]>) -> PlaylistRef {
-        let image = p.thumbnail.as_deref().map(hex);
+        let image = p.thumbnail.as_deref().map(|t| self.cover_id(t, covers::BROWSE_PX));
         PlaylistRef {
             uuid: self.ids.number(Kind::Playlist, &p.id).to_string(),
             title: p.title.clone(),
@@ -331,7 +347,7 @@ where
         AlbumRef {
             id: self.ids.number(Kind::Album, &a.id),
             title: a.title.clone(),
-            cover: a.thumbnail.as_deref().map(hex),
+            cover: a.thumbnail.as_deref().map(|t| self.cover_id(t, covers::BROWSE_PX)),
             number_of_tracks: tracks,
             release_date: (a.year > 0).then(|| a.year.to_string()),
             kind: a.release_type.as_ref().map(|t| t.to_uppercase()),
@@ -348,7 +364,7 @@ where
             s.album.as_ref().map(|link| AlbumRef {
                 id: self.ids.number(Kind::Album, &link.id),
                 title: link.name.clone(),
-                cover: s.thumbnail.as_deref().map(hex),
+                cover: s.thumbnail.as_deref().map(|t| self.cover_id(t, covers::BROWSE_PX)),
                 number_of_tracks: 0,
                 release_date: (s.year > 0).then(|| s.year.to_string()),
                 kind: None,
@@ -442,7 +458,7 @@ mod tests {
     use crate::youtube::tests::{fixture, Fake};
 
     fn api(name: &str, answers: Vec<(u16, Vec<u8>)>) -> Api<Fake> {
-        Api::new(YouTube::new(Fake::new(answers)), None, Ids::open(scratch(name)).unwrap(), HashSet::from(["failing".to_string()]))
+        Api::new(YouTube::new(Fake::new(answers)), None, Covers::new(), Ids::open(scratch(name)).unwrap(), HashSet::from(["failing".to_string()]))
     }
 
     fn json<H>(answer: Answer<'_, H>) -> (u16, Value) {
@@ -521,7 +537,9 @@ mod tests {
         assert_eq!(image, b"JPEG");
         let song = searched.songs.iter().find(|s| api.ids.number(Kind::Song, &s.video_id) == album["id"].as_i64().unwrap()).unwrap();
         let asked = api.youtube.http.asked.lock().unwrap().last().unwrap().url.clone();
-        assert_eq!(asked, yt::thumbnail_url(song.thumbnail.as_deref().unwrap(), 640));
+        assert_eq!(asked, covers::url(song.thumbnail.as_deref().unwrap(), 640));
+        let Answer::Image(again) = api.answer(&format!("/images/{cover}/640x640.jpg"), "", "resources.tidal.com") else { panic!("no image") };
+        assert_eq!(again, b"JPEG", "kept: no answer was left to fetch it again");
     }
 
     #[test]

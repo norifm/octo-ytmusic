@@ -157,9 +157,14 @@ where
 
     /// The image at `url`, None when it does not come.
     pub fn image(&self, url: &str) -> Option<Vec<u8>> {
-        let answer = run(self.http.send(yt::Request { url: url.to_string(), ..yt::Request::default() })).ok()?;
-        (answer.status == 200 && !answer.body.is_empty()).then_some(answer.body)
+        image(&self.http, url)
     }
+}
+
+/// The image at `url` through `http`, None when it does not come.
+pub fn image<H: yt::Http>(http: &H, url: &str) -> Option<Vec<u8>> {
+    let answer = run(http.send(yt::Request { url: url.to_string(), ..yt::Request::default() })).ok()?;
+    (answer.status == 200 && !answer.body.is_empty()).then_some(answer.body)
 }
 
 /// An audio file read in parts of at most [`yt::PART`] bytes, each one ranged request: YouTube sends a

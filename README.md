@@ -18,7 +18,7 @@ Add it next to octo-fiesta in the same Compose file:
 ```yaml
 services:
   octo-ytmusic:
-    build: ./octo-ytmusic            # a checkout of this repository
+    image: ghcr.io/norifm/octo-ytmusic:latest   # amd64 and arm64
     restart: unless-stopped
     volumes:
       - ./octo-ytmusic-data:/data   # ids.tsv and the covers' certificate authority
@@ -55,6 +55,9 @@ again.
 
 At startup octo-fiesta logs `SquidWTF Provider: DEPRECATED`. The warning is about squid.wtf's own
 servers, which are down. The provider still works against any instance, this one included.
+
+Each push to `main` publishes `ghcr.io/norifm/octo-ytmusic:latest` (and a `sha-…` tag); a `v*` tag
+also publishes that version and makes a GitHub release.
 
 ### Without Docker
 
@@ -121,6 +124,10 @@ YouTube cover. octo-fiesta trusts it through `ca-bundle.crt`: the system's autho
 server made on its first start and keeps in `/data`. The service is healthy once that file is written,
 so octo-fiesta waits for it. Only octo-fiesta's own requests see the alias; nothing else on the
 machine is touched. octo-fiesta also proxies covers to its clients, so clients get them too.
+
+Every cover the server lists (in a search, on a page) is fetched right away in the background and
+kept in memory (the last 500), so octo-fiesta's fetch, when a client asks, is answered at once instead
+of waiting on Google. Covers are asked of Google at JPEG quality 80, about 40% lighter than its 90.
 
 Without the alias and the bundle (`COVERS_PORT` unset, or the server outside Docker), covers still
 work for the library: the server puts each song's cover (1200 px) into the file it sends, and

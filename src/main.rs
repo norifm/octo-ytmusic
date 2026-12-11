@@ -4,6 +4,7 @@
 //! for ten minutes.
 
 mod api;
+mod covers;
 mod deezer;
 mod ids;
 mod mp4;
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Response, Server};
 
 use api::{Answer, Api};
+use covers::Covers;
 use deezer::Deezer;
 use ids::Ids;
 use youtube::{Wire, YouTube};
@@ -38,7 +40,9 @@ fn main() {
     let failing: HashSet<String> = setting("FAIL_VIDEOS", "").split(',').map(str::trim).filter(|v| !v.is_empty()).map(String::from).collect();
     // Off with DEEZER_LOOKUP=false: no ISRCs, BPMs or release days then.
     let deezer = (setting("DEEZER_LOOKUP", "true") != "false").then(|| Deezer::new(Wire::quick(Duration::from_secs(3))));
-    let api = Arc::new(Api::new(YouTube::new(Wire::new()), deezer, ids, failing));
+    let images = Wire::quick(Duration::from_secs(15));
+    let covers = Covers::ahead(6, Arc::new(move |url: &str| youtube::image(&images, url)));
+    let api = Arc::new(Api::new(YouTube::new(Wire::new()), deezer, covers, ids, failing));
 
     // Covers while browsing: answer resources.tidal.com over TLS (see tls.rs). Off unless COVERS_PORT is set.
     if let Some(port) = env::var("COVERS_PORT").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
