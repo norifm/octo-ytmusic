@@ -21,7 +21,11 @@ use crate::youtube::{Failure, Kept, YouTube, COUNTED};
 const AUDIO_QUALITY: &str = "HIGH";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum Preview { Songs, Albums, Artists, Playlists }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Route {
+    SearchPreview(Preview, String),
     SearchSongs(String),
     SearchAlbums(String),
     SearchArtists(String),
@@ -40,6 +44,11 @@ enum Route {
 fn route(path: &str, query: &str) -> Option<Route> {
     let params: HashMap<String, String> = form_urlencoded::parse(query.as_bytes()).into_owned().collect();
     let text = |key: &str| params.get(key).cloned();
+    // Stock SquidWTF forwards the query to each category, dropping extra parameters.
+    let search = |key, kind, regular: fn(String) -> Route| text(key).map(|q| match q.strip_prefix("nori-preview:") {
+        Some(query) => Route::SearchPreview(kind, query.to_string()),
+        None => regular(q),
+    });
     let number = |key: &str| params.get(key).and_then(|v| v.parse().ok());
     if let Some(rest) = path.strip_prefix("/images/") {
         let (cover, file) = rest.rsplit_once('/')?;
@@ -50,10 +59,10 @@ fn route(path: &str, query: &str) -> Option<Route> {
         return n.parse().ok().map(Route::Audio);
     }
     match path.trim_end_matches('/') {
-        "/search" => text("s").map(Route::SearchSongs)
-            .or_else(|| text("al").map(Route::SearchAlbums))
-            .or_else(|| text("a").map(Route::SearchArtists))
-            .or_else(|| text("p").map(Route::SearchPlaylists)),
+        "/search" => search("s", Preview::Songs, Route::SearchSongs)
+            .or_else(|| search("al", Preview::Albums, Route::SearchAlbums))
+            .or_else(|| search("a", Preview::Artists, Route::SearchArtists))
+            .or_else(|| search("p", Preview::Playlists, Route::SearchPlaylists)),
         "/info" => number("id").map(Route::Info),
         "/track" => number("id").map(Route::Track),
         "/album" => number("id").map(Route::Album),
@@ -245,6 +254,15 @@ where
     fn routed(&self, route: Route, host: &str) -> Result<Answer<'_>, Failure> {
         let data = |v: serde_json::Value| Ok(Answer::Json(200, json!({ "version": "2.0", "data": v }).to_string()));
         match route {
+            Route::SearchPreview(kind, q) => {
+                let found = self.youtube.preview(&q);
+                match kind {
+                    Preview::Songs => data(listing(found.songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect())),
+                    Preview::Albums => data(json!({ "albums": listing(found.albums.iter().map(|a| self.album_ref(a, 0)).collect()) })),
+                    Preview::Artists => data(json!({ "artists": listing(found.artists.iter().map(|a| self.search_artist(a)).collect()) })),
+                    Preview::Playlists => data(json!({ "playlists": listing(Vec::<PlaylistRef>::new()) })),
+                }
+            }
             Route::SearchSongs(q) => {
                 let first = self.youtube.search_first(&q)?;
                 // Start the first covers while YouTube fills in song lengths.
@@ -269,10 +287,7 @@ where
                 // An artist whose picture the search has not come with yet is given one looked up when
                 // it is shown.
                 let found = self.youtube.search_first(&q)?.artists;
-                let artists: Vec<ArtistRef> = found.iter().map(|a| ArtistRef {
-                    picture: Some(a.thumbnail.as_deref().map_or_else(|| hex(&format!("{ARTIST_PICTURE}{}", a.id)), |t| self.cover_id(t, &[ARTIST_PX]))),
-                    ..self.artist_ref(&a.id, &a.name, None)
-                }).collect();
+                let artists: Vec<ArtistRef> = found.iter().map(|a| self.search_artist(a)).collect();
                 data(json!({ "artists": listing(artists) }))
             }
             Route::SearchPlaylists(q) => {
@@ -440,6 +455,13 @@ where
 
     fn youtube_id(&self, kind: Kind, number: i64) -> Result<String, Failure> {
         self.ids.youtube(kind, number).ok_or_else(|| Failure::NotFound(format!("no {kind:?} {number}")))
+    }
+
+    fn search_artist(&self, a: &yt::Artist) -> ArtistRef {
+        ArtistRef {
+            picture: Some(a.thumbnail.as_deref().map_or_else(|| hex(&format!("{ARTIST_PICTURE}{}", a.id)), |t| self.cover_id(t, &[ARTIST_PX]))),
+            ..self.artist_ref(&a.id, &a.name, None)
+        }
     }
 
     fn artist_ref(&self, id: &str, name: &str, thumbnail: Option<&str>) -> ArtistRef {
@@ -719,6 +741,24 @@ mod tests {
         for (path, query, want) in table {
             assert_eq!(route(path, query), want, "{path}?{query}");
         }
+    }
+
+    #[test]
+    fn stock_searches_share_a_preview_across_categories() {
+        let api = routed_api("stock-preview", Vec::new());
+        let search = |kind| ok(&api, "/search/", &format!("{kind}=nori-preview%3Apink+flo"))["data"].clone();
+        assert_eq!(search("a")["artists"]["items"][0]["name"], "PINK FLOYD");
+        assert!(!search("al")["albums"]["items"].as_array().unwrap().is_empty());
+        assert!(search("s")["items"].as_array().unwrap().is_empty());
+        assert!(search("p")["playlists"]["items"].as_array().unwrap().is_empty());
+        api.after("/search/", "s=nori-preview%3Apink+flo");
+        assert_eq!(api.youtube.http.searches(), 0, "previews ask for suggestions only");
+        let songs = ok(&api, "/search/", "s=pink+flo");
+        assert!(!songs["data"]["items"].as_array().unwrap().is_empty());
+        assert_eq!(api.youtube.http.searches(), 4);
+        let asked = api.youtube.http.asked.lock().unwrap();
+        assert_eq!(asked.iter().filter(|r| r.url.contains("get_search_suggestions")).count(), 1);
+        assert!(asked.iter().all(|r| !r.body.as_deref().unwrap_or_default().contains("nori-preview")));
     }
 
     /// A searched song's details, its stream, its album's cover: each by the numbers the search gave.

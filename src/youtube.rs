@@ -105,6 +105,12 @@ impl<K: Eq + Hash + Clone, V: Clone, const MAX: usize> Kept<K, V, MAX> {
         self.ready_with(key, V::clone)
     }
 
+    fn ready_or_running(&self, key: &K) -> bool {
+        self.0.lock().unwrap().get(key).is_some_and(|slot| {
+            slot.try_lock().map_or(true, |v| v.as_ref().is_some_and(|(at, _)| at.elapsed() < KEEP))
+        })
+    }
+
     fn ready_with<T>(&self, key: &K, take: impl FnOnce(&V) -> T) -> Option<T> {
         let slot = Arc::clone(self.0.lock().unwrap().get(key)?);
         let slot = slot.try_lock().ok()?;
@@ -172,6 +178,8 @@ pub struct YouTube<H> {
     pub(crate) http: H,
     tube: yt::InnerTube,
     searches: Kept<String, yt::SearchResults>,
+    suggestions: Kept<String, yt::Suggestions, 64>,
+    previews: Kept<String, Option<yt::SearchResults>, 64>,
     firsts: Firsts,
     albums: Kept<String, yt::AlbumPage>,
     artists: Kept<String, yt::ArtistPage>,
@@ -189,7 +197,7 @@ where
 {
     pub fn new(http: H) -> Arc<Self> {
         let (searches, firsts) = (Kept::new(), Firsts::default());
-        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), channels: Kept::new(), owners: Kept::new() })
+        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, suggestions: Kept::new(), previews: Kept::new(), firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), channels: Kept::new(), owners: Kept::new() })
     }
 
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
@@ -198,16 +206,27 @@ where
         self.searched_for(query, true)
     }
 
+    fn suggestions(&self, query: &String) -> Result<yt::Suggestions, Failure> {
+        self.suggestions.get_or(query, || Ok(run(self.tube.search_suggestions(&self.http, query))?))
+    }
+
+    /// Stock octo-fiesta asks each category separately. Share one suggestion request.
+    pub fn preview(&self, query: &str) -> yt::SearchResults {
+        let q = key(query);
+        self.previews.get_or(&q, || Ok(run(self.tube.search_preview(&self.http, self.suggestions(&q)?)))).ok().flatten().unwrap_or_default()
+    }
+
     /// Searches YouTube Music's first suggestion for `typed` (the search being typed) ahead, unless
     /// it is what was typed: once it is typed out, it is found at once. Its albums and playlists are
     /// not opened (they are once it is asked for): most guesses never are, and a search's pages are
     /// most of its work.
     pub fn guess(self: &Arc<Self>, typed: &str) {
-        if self.searches.ready_with(&key(typed), |_| ()).is_some() {
+        let q = key(typed);
+        if self.searches.ready_with(&q, |_| ()).is_some() || self.previews.ready_or_running(&q) {
             return;
         }
-        let Ok(suggested) = run(self.tube.suggestions(&self.http, typed)) else { return };
-        if let Some(guess) = suggested.into_iter().next().filter(|g| key(g) != key(typed)) {
+        let Ok(suggested) = self.suggestions(&q) else { return };
+        if let Some(guess) = suggested.queries.into_iter().next().filter(|g| key(g) != q) {
             let _ = self.searched_for(&guess, false);
         }
     }
@@ -864,6 +883,15 @@ pub mod tests {
         assert_eq!(asked(vec![(404, Vec::new()), (200, wide.clone())], listed), (Some(true), vec!["https://i.ytimg.com/vi/abc/hq720.jpg".to_string(), listed.to_string()]));
         let cover = "https://lh3.googleusercontent.com/x=w640-h640-p-l80-rj";
         assert_eq!(asked(vec![(200, wide)], cover).1, [cover]);
+    }
+
+    #[test]
+    fn search_ahead_and_previews_share_the_suggestions() {
+        let yt = YouTube::new(Fake::routed(Vec::new()));
+        yt.guess("Pink Flo");
+        let preview = yt.preview("pink flo");
+        assert_eq!(preview.artists[0].name, "PINK FLOYD");
+        assert_eq!(yt.http.asked.lock().unwrap().iter().filter(|r| r.url.contains("get_search_suggestions")).count(), 1);
     }
 
     #[test]

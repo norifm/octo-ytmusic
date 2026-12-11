@@ -57,8 +57,9 @@ The default timeout is 5 seconds. A large playlist can take longer because YouTu
 downloaded song for one below the configured quality, so `AUTO_UPGRADE_QUALITY` never downloads it
 again.
 
-At startup octo-fiesta logs `SquidWTF Provider: DEPRECATED`. The warning is about squid.wtf's own
-servers, which are down. The provider still works against any instance, this one included.
+At startup octo-fiesta logs `SquidWTF Provider: DEPRECATED`. The public servers have stopped
+serving full tracks. The provider still accepts a self-hosted instance, but upstream may remove
+the provider. Pin a working octo-fiesta image if you depend on it.
 
 Each push to `main` publishes `ghcr.io/norifm/octo-ytmusic:latest` (and a `sha-…` tag); a `v*` tag
 also publishes that version and makes a GitHub release.
@@ -98,6 +99,18 @@ octo-fiesta saves it as `.m4a`, tags it and writes its lyrics (from LRCLIB). Nav
 file and serves it unchanged.
 
 octo-fiesta lists a playlist search's results as albums, as it does for every provider.
+
+## Early search matches in Nori
+
+On a Nori build with preview support, open the server profile's advanced settings and add
+`X-Nori-Search: octo-ytmusic` to the extra headers. Use this only for an octo-fiesta server
+configured with this bridge. Leave it out for a direct Navidrome connection.
+
+Nori sends two searches together. Stock octo-fiesta forwards the query starting with
+`nori-preview:` to this server, which strips the prefix and returns up to five matches from
+YouTube Music suggestions. The ordinary search includes Navidrome and replaces the preview
+as soon as it finishes. If suggestions have no usable matches, Nori waits for that search.
+Other Subsonic clients can keep sending one ordinary search.
 
 ## Song details
 
