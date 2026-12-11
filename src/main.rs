@@ -42,7 +42,11 @@ fn main() {
     let deezer = (setting("DEEZER_LOOKUP", "true") != "false").then(|| Deezer::new(Wire::quick(Duration::from_secs(3))));
     let images = Wire::quick(Duration::from_secs(15));
     let covers = Covers::ahead(6, Arc::new(move |url: &str| youtube::image(&images, url)));
-    let api = Arc::new(Api::new(YouTube::new(Wire::new()), deezer, covers, ids, failing));
+    let mut api = Api::new(YouTube::new(Wire::new()), deezer, covers, ids, failing);
+    if let Ok(ms) = setting("COUNT_WAIT_MS", "").parse() {
+        api.count_wait = Duration::from_millis(ms);
+    }
+    let api = Arc::new(api);
 
     // Covers while browsing: answer resources.tidal.com over TLS (see tls.rs). Off unless COVERS_PORT is set.
     if let Some(port) = env::var("COVERS_PORT").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
@@ -69,6 +73,12 @@ fn serve(server: &Server, api: &Arc<Api<Wire>>) {
             let started = Instant::now();
             let url = request.url().to_string();
             let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+            // Deezer's lookups for what a search finds go out beside its answer.
+            if path.starts_with("/search") {
+                let ahead = Arc::clone(&api);
+                let (p, q) = (path.to_string(), query.to_string());
+                std::thread::spawn(move || ahead.after(&p, &q));
+            }
             let host = request.headers().iter().find(|h| h.field.equiv("Host")).map(|h| h.value.to_string()).unwrap_or_default();
             let (status, sent) = match api.answer(path, query, &host) {
                 Answer::Json(status, body) => {
@@ -84,7 +94,6 @@ fn serve(server: &Server, api: &Arc<Api<Wire>>) {
             };
             let outcome = sent.map_or_else(|e| format!(" (not sent: {e})"), |()| String::new());
             eprintln!("{status} {host}{url} {} ms{outcome}", started.elapsed().as_millis());
-            api.after(path, query);
         });
     }
 }

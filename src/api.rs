@@ -3,7 +3,8 @@
 //! (`Models/SquidWTF/TidalApiResponses.cs`), answered from YouTube Music.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use innertube_music as yt;
@@ -13,7 +14,7 @@ use serde_json::json;
 use crate::covers::{self, Covers};
 use crate::deezer::{better_date, AlbumFacts, Deezer, SongFacts};
 use crate::ids::{Ids, Kind};
-use crate::youtube::{Failure, Parts, YouTube};
+use crate::youtube::{Failure, Parts, YouTube, COUNTED};
 
 /// octo-fiesta announces a song whose quality is lossy as AAC (`TidalQuality.ExpectedFormat`).
 const AUDIO_QUALITY: &str = "HIGH";
@@ -132,7 +133,9 @@ struct Creator {
 }
 
 pub struct Api<H> {
-    youtube: YouTube<H>,
+    youtube: Arc<YouTube<H>>,
+    /// How long a search's albums and playlists wait for their song counts once its songs are found.
+    pub count_wait: Duration,
     /// Where ISRCs, BPMs and release days are looked up; None to look up nothing.
     deezer: Option<Deezer<H>>,
     ids: Ids,
@@ -149,21 +152,24 @@ pub struct Api<H> {
 /// How much of a file is asked first, for its `moov`: YouTube's is under a kilobyte.
 const HEAD: u64 = 64 * 1024;
 
-/// How many of a search's albums, and of its playlists, are opened for their song count.
-const COUNTED: usize = 10;
-
 /// The size octo-fiesta fetches an artist's picture at (`750x750.jpg`).
 const ARTIST_PX: u32 = 750;
 
 /// The cover's size in a file.
 const COVER_PX: u32 = 1200;
 
-impl<H: yt::Http + Sync> Api<H>
+/// How long a search's counts are waited for by default.
+pub const COUNT_WAIT: Duration = Duration::from_millis(200);
+
+/// The longest a search's counts are waited for at all: octo-fiesta gives up on an answer after five seconds.
+const MOST_WAIT: Duration = Duration::from_secs(3);
+
+impl<H: yt::Http + Send + Sync + 'static> Api<H>
 where
     H::Error: std::fmt::Display,
 {
-    pub fn new(youtube: YouTube<H>, deezer: Option<Deezer<H>>, covers: Covers, ids: Ids, failing: HashSet<String>) -> Self {
-        Api { youtube, deezer, covers, ids, failing, listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()) }
+    pub fn new(youtube: Arc<YouTube<H>>, deezer: Option<Deezer<H>>, covers: Covers, ids: Ids, failing: HashSet<String>) -> Self {
+        Api { youtube, count_wait: COUNT_WAIT, deezer, covers, ids, failing, listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()) }
     }
 
     /// The answer to `path?query`; `host` is the address octo-fiesta reached this server at.
@@ -177,11 +183,12 @@ where
         }
     }
 
-    /// Work done once `path?query` is answered: the albums a search found are looked up on Deezer, so
-    /// opening one (octo-fiesta does for each cover it shows) is answered from what was kept.
+    /// Work done beside the answer to `path?query`: the albums a search finds are looked up on Deezer as
+    /// soon as their pages come, so opening one (octo-fiesta does for each cover it shows) is answered
+    /// from what was kept.
     pub fn after(&self, path: &str, query: &str) {
         let (Some(Route::SearchAlbums(q)), Some(_)) = (route(path, query), &self.deezer) else { return };
-        let Ok(found) = self.youtube.search(&q) else { return };
+        let Ok(found) = self.youtube.search_first(&q) else { return };
         std::thread::scope(|scope| {
             for a in found.albums.iter().take(COUNTED) {
                 scope.spawn(|| {
@@ -191,6 +198,30 @@ where
                 });
             }
         });
+    }
+
+    /// Each of `ids` as `ready` has it: waited for until all are there, or until `query`'s whole search
+    /// is in and [`Api::count_wait`] more has passed. One not kept nor being asked for is asked by
+    /// `open` on a thread of its own.
+    fn when_ready<T>(&self, query: &str, ids: &[String], ready: impl Fn(&str) -> Option<T>, open: fn(&YouTube<H>, &str)) -> Vec<Option<T>> {
+        for id in ids.iter().filter(|id| ready(id).is_none()) {
+            let (me, id) = (Arc::clone(&self.youtube), id.clone());
+            std::thread::spawn(move || open(&me, &id));
+        }
+        let (started, mut searched) = (Instant::now(), None::<Instant>);
+        loop {
+            let got: Vec<Option<T>> = ids.iter().map(|id| ready(id)).collect();
+            if got.iter().all(Option::is_some) {
+                return got;
+            }
+            // A search that failed after its first part, or a page that never comes, is not waited
+            // for past octo-fiesta's patience.
+            let whole_in = self.youtube.searched(query) && searched.get_or_insert_with(Instant::now).elapsed() >= self.count_wait;
+            if whole_in || started.elapsed() >= MOST_WAIT {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 
     /// Deezer's facts of album `page` with `count` songs, when Deezer is asked.
@@ -207,13 +238,13 @@ where
                 data(json!(listing(songs)))
             }
             Route::SearchAlbums(q) => {
-                // Search cards don't count an album's songs; its page does, asked side by side (and kept
-                // for when it is opened).
-                let found = self.youtube.search(&q)?.albums;
-                let counts: Vec<usize> = std::thread::scope(|scope| {
-                    let asked: Vec<_> = found.iter().take(COUNTED).map(|a| scope.spawn(|| self.youtube.album(&a.id).ok())).collect();
-                    asked.into_iter().map(|h| h.join().ok().flatten().map_or(0, |p| p.songs.iter().filter(|s| downloadable(s)).count())).collect()
-                });
+                // Search cards don't count an album's songs; its page does, opened ahead (and kept for
+                // when it is opened).
+                let found = self.youtube.search_first(&q)?.albums;
+                let ids: Vec<String> = found.iter().take(COUNTED).map(|a| a.id.clone()).collect();
+                let counts: Vec<usize> = self.when_ready(&q, &ids, |id| self.youtube.album_ready(id), |me, id| {
+                    me.album(id).ok();
+                }).into_iter().map(|p| p.map_or(0, |p| p.songs.iter().filter(|s| downloadable(s)).count())).collect();
                 let albums: Vec<AlbumRef> = found.iter().enumerate().map(|(i, a)| self.album_ref(a, counts.get(i).copied().unwrap_or(0))).collect();
                 data(json!({ "albums": listing(albums) }))
             }
@@ -222,15 +253,15 @@ where
                 data(json!({ "artists": listing(artists) }))
             }
             Route::SearchPlaylists(q) => {
-                // Search cards don't count a playlist's songs; each one's header does, asked side by side.
-                let found = self.youtube.search(&q)?.playlists;
-                let headed: Vec<yt::Playlist> = std::thread::scope(|scope| {
-                    let asked: Vec<_> = found.iter().take(COUNTED).map(|p| scope.spawn(|| self.youtube.playlist_header(&p.id).ok())).collect();
-                    asked.into_iter().zip(&found).map(|(h, p)| {
-                        let header = h.join().ok().flatten();
-                        yt::Playlist { song_count: header.as_ref().and_then(|h| h.song_count).or(p.song_count), author: p.author.clone().or_else(|| header?.author), ..p.clone() }
-                    }).chain(found.iter().skip(COUNTED).cloned()).collect()
+                // Search cards don't count a playlist's songs; each one's header does, opened ahead.
+                let found = self.youtube.search_first(&q)?.playlists;
+                let ids: Vec<String> = found.iter().take(COUNTED).map(|p| p.id.clone()).collect();
+                let headers = self.when_ready(&q, &ids, |id| self.youtube.playlist_header_ready(id), |me, id| {
+                    me.playlist_header(id).ok();
                 });
+                let headed: Vec<yt::Playlist> = headers.into_iter().zip(&found).map(|(header, p)| {
+                    yt::Playlist { song_count: header.as_ref().and_then(|h| h.song_count).or(p.song_count), author: p.author.clone().or_else(|| header?.author), ..p.clone() }
+                }).chain(found.iter().skip(COUNTED).cloned()).collect();
                 let playlists: Vec<PlaylistRef> = headed.iter().map(|p| self.playlist_ref(p, None)).collect();
                 data(json!({ "playlists": listing(playlists) }))
             }
@@ -485,6 +516,12 @@ mod tests {
         Api::new(YouTube::new(Fake::new(answers)), None, Covers::new(), Ids::open(scratch(name)).unwrap(), HashSet::from(["failing".to_string()]))
     }
 
+    /// An API whose YouTube answers searches and the pages opened ahead of them by what they ask
+    /// ([`Fake::routed`]), and anything else with `rest` in turn.
+    fn routed_api(name: &str, rest: Vec<(u16, Vec<u8>)>) -> Api<Fake> {
+        Api::new(YouTube::new(Fake::routed(rest)), None, Covers::new(), Ids::open(scratch(name)).unwrap(), HashSet::new())
+    }
+
     fn json<H>(answer: Answer<'_, H>) -> (u16, Value) {
         match answer {
             Answer::Json(status, body) => (status, serde_json::from_str(&body).unwrap()),
@@ -492,17 +529,13 @@ mod tests {
         }
     }
 
-    fn ok<H: yt::Http + Sync>(api: &Api<H>, path: &str, query: &str) -> Value
+    fn ok<H: yt::Http + Send + Sync + 'static>(api: &Api<H>, path: &str, query: &str) -> Value
     where
         H::Error: std::fmt::Display,
     {
         let (status, v) = json(api.answer(path, query, "fixture:8090"));
         assert_eq!(status, 200, "{path}?{query}: {v}");
         v
-    }
-
-    fn search() -> Vec<(u16, Vec<u8>)> {
-        ["search_all", "search_songs", "search_albums", "search_artists", "queue"].map(|f| (200, fixture(f))).to_vec()
     }
 
     #[test]
@@ -532,9 +565,7 @@ mod tests {
     /// A searched song's details, its stream, its album's cover: each by the numbers the search gave.
     #[test]
     fn a_searched_song_is_found_again_by_its_number() {
-        let mut answers = search();
-        answers.push((200, b"JPEG".to_vec()));
-        let api = api("search", answers);
+        let api = routed_api("search", vec![(200, b"JPEG".to_vec())]);
         let found = ok(&api, "/search/", "s=daft%20punk");
         let items = found["data"]["items"].as_array().unwrap();
         let first = &items[0];
@@ -560,7 +591,7 @@ mod tests {
         let Answer::Image(image) = api.answer(&format!("/images/{cover}/640x640.jpg"), "", "resources.tidal.com") else { panic!("no image") };
         assert_eq!(image, b"JPEG");
         let song = searched.songs.iter().find(|s| api.ids.number(Kind::Song, &s.video_id) == album["id"].as_i64().unwrap()).unwrap();
-        let asked = api.youtube.http.asked.lock().unwrap().last().unwrap().url.clone();
+        let asked = api.youtube.http.asked.lock().unwrap().iter().rev().find(|r| !r.url.contains("/youtubei/")).unwrap().url.clone();
         assert_eq!(asked, covers::url(song.thumbnail.as_deref().unwrap(), 640));
         let Answer::Image(again) = api.answer(&format!("/images/{cover}/640x640.jpg"), "", "resources.tidal.com") else { panic!("no image") };
         assert_eq!(again, b"JPEG", "kept: no answer was left to fetch it again");
@@ -568,10 +599,7 @@ mod tests {
 
     #[test]
     fn a_search_s_albums_are_looked_up_on_deezer_once_answered() {
-        let searched = YouTube::new(Fake::new(search())).search("daft punk").unwrap();
-        let mut answers = search();
-        answers.extend((0..searched.albums.len().min(COUNTED)).map(|_| (200, fixture("album"))));
-        let mut api = api("search-deezer", answers);
+        let mut api = routed_api("search-deezer", Vec::new());
         // Deezer that never answers: each lookup is one request, and its None is kept.
         api.deezer = Some(Deezer::new(Fake::new(Vec::new())));
         ok(&api, "/search/", "al=daft%20punk");
@@ -587,11 +615,7 @@ mod tests {
 
     #[test]
     fn albums_and_artists_of_a_search() {
-        let searched = YouTube::new(Fake::new(search())).search("daft punk").unwrap();
-        let mut answers = search();
-        answers.extend((0..searched.albums.len().min(COUNTED)).map(|_| (200, fixture("album"))));
-        answers.extend((0..COUNTED).map(|_| (200, fixture("playlist"))));
-        let api = api("search-kinds", answers);
+        let api = routed_api("search-kinds", Vec::new());
         let albums = ok(&api, "/search/", "al=daft%20punk");
         assert_eq!(albums["data"]["albums"]["items"][0]["title"], "Random Access Memories");
         let album_page = YouTube::new(Fake::new(vec![(200, fixture("album"))])).album("x").unwrap();

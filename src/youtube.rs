@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::io::{self, Read};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,13 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
         Kept(Mutex::new(HashMap::new()))
     }
 
+    /// The kept answer when there is one and nobody is asking for it now.
+    pub fn ready(&self, key: &K) -> Option<V> {
+        let slot = Arc::clone(self.0.lock().unwrap().get(key)?);
+        let slot = slot.try_lock().ok()?;
+        slot.as_ref().filter(|(at, _)| at.elapsed() < KEEP).map(|(_, v)| v.clone())
+    }
+
     /// The kept answer, else `ask`'s. A key is locked while it is asked: octo-fiesta asks for a
     /// search's songs, albums and artists at once, and they wait for one search instead of making three.
     pub fn get_or(&self, key: &K, ask: impl FnOnce() -> Result<V, Failure>) -> Result<V, Failure> {
@@ -82,26 +89,95 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
     }
 }
 
+/// How many of a search's albums, and of its playlists, are opened ahead for their song counts.
+pub const COUNTED: usize = 10;
+
+/// A search's first part ([`yt::InnerTube::search_in_parts`]): albums and playlists final.
+#[derive(Default)]
+struct Firsts {
+    found: Mutex<HashMap<String, (Instant, yt::SearchResults)>>,
+    came: Condvar,
+}
+
 pub struct YouTube<H> {
     pub(crate) http: H,
     tube: yt::InnerTube,
     searches: Kept<String, yt::SearchResults>,
+    firsts: Firsts,
     albums: Kept<String, yt::AlbumPage>,
     artists: Kept<String, yt::ArtistPage>,
     playlists: Kept<String, yt::PlaylistPage>,
     playlist_headers: Kept<String, yt::Playlist>,
 }
 
-impl<H: yt::Http + Sync> YouTube<H>
+impl<H: yt::Http + Send + Sync + 'static> YouTube<H>
 where
     H::Error: std::fmt::Display,
 {
-    pub fn new(http: H) -> Self {
-        YouTube { http, tube: yt::InnerTube::default(), searches: Kept::new(), albums: Kept::new(), artists: Kept::new(), playlists: Kept::new(), playlist_headers: Kept::new() }
+    pub fn new(http: H) -> Arc<Self> {
+        let (searches, firsts) = (Kept::new(), Firsts::default());
+        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, firsts, albums: Kept::new(), artists: Kept::new(), playlists: Kept::new(), playlist_headers: Kept::new() })
     }
 
-    pub fn search(&self, query: &str) -> Result<yt::SearchResults, Failure> {
-        self.searches.get_or(&query.to_string(), || Ok(run(self.tube.search(&self.http, query))?))
+    /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
+    /// playlists are opened, each on a thread of its own, while the rest is asked for.
+    pub fn search(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
+        self.searches.get_or(&query.to_string(), || {
+            let found = run(self.tube.search_in_parts(&self.http, query, |first| self.first_found(query, first)));
+            self.firsts.came.notify_all();
+            Ok(found?)
+        })
+    }
+
+    /// `query`'s albums and playlists, as soon as its search has them: they don't wait for its songs'
+    /// lengths and artists' pictures.
+    pub fn search_first(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
+        if let Some(found) = self.searches.ready(&query.to_string()) {
+            return Ok(found);
+        }
+        let (me, q) = (Arc::clone(self), query.to_string());
+        let whole = std::thread::spawn(move || me.search(&q));
+        let mut found = self.firsts.found.lock().unwrap();
+        loop {
+            if let Some((_, first)) = found.get(query) {
+                return Ok(first.clone());
+            }
+            if whole.is_finished() {
+                drop(found);
+                return whole.join().unwrap_or_else(|_| Err(Failure::Upstream("the search failed".into())));
+            }
+            found = self.firsts.came.wait_timeout(found, Duration::from_millis(50)).unwrap().0;
+        }
+    }
+
+    fn first_found(self: &Arc<Self>, query: &str, first: &yt::SearchResults) {
+        for a in first.albums.iter().take(COUNTED) {
+            let (me, id) = (Arc::clone(self), a.id.clone());
+            std::thread::spawn(move || me.album(&id));
+        }
+        for p in first.playlists.iter().take(COUNTED) {
+            let (me, id) = (Arc::clone(self), p.id.clone());
+            std::thread::spawn(move || me.playlist_header(&id));
+        }
+        let mut found = self.firsts.found.lock().unwrap();
+        found.retain(|_, (at, _)| at.elapsed() < KEEP);
+        found.insert(query.to_string(), (Instant::now(), first.clone()));
+        self.firsts.came.notify_all();
+    }
+
+    /// Whether `query`'s whole search is kept.
+    pub fn searched(&self, query: &str) -> bool {
+        self.searches.ready(&query.to_string()).is_some()
+    }
+
+    /// Album `id`'s page when it is kept.
+    pub fn album_ready(&self, id: &str) -> Option<yt::AlbumPage> {
+        self.albums.ready(&id.to_string())
+    }
+
+    /// Playlist `id`'s header when it is kept.
+    pub fn playlist_header_ready(&self, id: &str) -> Option<yt::Playlist> {
+        self.playlist_headers.ready(&id.to_string())
     }
 
     pub fn album(&self, id: &str) -> Result<yt::AlbumPage, Failure> {
@@ -239,6 +315,10 @@ impl Wire {
         let config = config
             // An error status is an answer: innertube-music reads it.
             .http_status_as_error(false)
+            // A search opens a score of pages at once: their connections kept, the next one's skip
+            // the TLS handshakes.
+            .max_idle_connections(64)
+            .max_idle_connections_per_host(32)
             .build();
         Wire(config.into())
     }
@@ -303,10 +383,15 @@ pub mod tests {
     use super::*;
 
     /// Answers each request with the next of `answers` and keeps what was asked; out of answers, a
-    /// transport error.
+    /// transport error. Routed, a search, a queue and an album's or playlist's page are answered by
+    /// what they ask instead, from the fixtures of a search for "daft punk": what is opened ahead of a
+    /// search goes out in no set order.
     #[derive(Default)]
     pub struct Fake {
         answers: Mutex<Vec<yt::Response>>,
+        routed: bool,
+        /// Holds a routed queue's answer until it is sent a go.
+        pub queue_held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         pub asked: Mutex<Vec<yt::Request>>,
     }
 
@@ -315,14 +400,49 @@ pub mod tests {
             let answers = answers.into_iter().rev().map(|(status, body)| yt::Response { status, body, set_cookies: Vec::new() }).collect();
             Fake { answers: Mutex::new(answers), ..Fake::default() }
         }
+
+        /// A routed fake, answering anything else with `rest` in turn.
+        pub fn routed(rest: Vec<(u16, Vec<u8>)>) -> Fake {
+            Fake { routed: true, ..Fake::new(rest) }
+        }
+
+        /// How many searches were asked for.
+        pub fn searches(&self) -> usize {
+            self.asked.lock().unwrap().iter().filter(|r| r.url.contains("/v1/search")).count()
+        }
+
+        fn route(request: &yt::Request) -> Option<&'static str> {
+            let body: serde_json::Value = serde_json::from_str(request.body.as_deref()?).ok()?;
+            let field = |name: &str| body[name].as_str().unwrap_or_default().to_string();
+            if request.url.contains("/v1/search") {
+                return Some(match field("params").as_str() {
+                    "" => "search_all",
+                    "EgWKAQIIAWoKEAkQBRAKEAMQBA==" => "search_songs",
+                    "EgWKAQIYAWoKEAkQBRAKEAMQBA==" => "search_albums",
+                    _ => "search_artists",
+                });
+            }
+            if request.url.contains("/music/get_queue") {
+                return Some("queue");
+            }
+            let browsed = field("browseId");
+            (request.url.contains("/v1/browse") && browsed.starts_with("MPREb")).then_some("album").or_else(|| (request.url.contains("/v1/browse") && browsed.starts_with("VL")).then_some("playlist"))
+        }
     }
 
     impl yt::Http for Fake {
         type Error = String;
 
         fn send(&self, request: yt::Request) -> impl Future<Output = Result<yt::Response, String>> + Send {
+            let routed = Fake::route(&request).filter(|_| self.routed);
+            if routed == Some("queue") {
+                if let Some(held) = &*self.queue_held.lock().unwrap() {
+                    held.recv().ok();
+                }
+            }
+            let routed = routed.map(|name| yt::Response { status: 200, body: fixture(name), set_cookies: Vec::new() });
             self.asked.lock().unwrap().push(request);
-            std::future::ready(self.answers.lock().unwrap().pop().ok_or_else(|| "no answer left".to_string()))
+            std::future::ready(routed.or_else(|| self.answers.lock().unwrap().pop()).ok_or_else(|| "no answer left".to_string()))
         }
     }
 
@@ -374,25 +494,39 @@ pub mod tests {
 
     #[test]
     fn a_search_is_asked_once_for_songs_albums_and_artists() {
-        let answers = ["search_all", "search_songs", "search_albums", "search_artists", "queue"].map(|f| (200, fixture(f)));
-        let yt = YouTube::new(Fake::new(answers.to_vec()));
+        let yt = YouTube::new(Fake::routed(Vec::new()));
         let first = yt.search("daft punk").unwrap();
-        let asked = yt.http.asked.lock().unwrap().len();
         assert_eq!(yt.search("daft punk").unwrap(), first);
-        assert_eq!(yt.http.asked.lock().unwrap().len(), asked, "the second from what was kept");
+        assert_eq!(yt.http.searches(), 4, "the second from what was kept");
         assert!(!first.songs.is_empty());
     }
 
     #[test]
+    fn a_search_s_albums_are_opened_while_its_lengths_are_asked() {
+        let (go, held) = std::sync::mpsc::channel();
+        let yt = YouTube::new(Fake { queue_held: Mutex::new(Some(held)), ..Fake::routed(Vec::new()) });
+        let first = yt.search_first("daft punk").unwrap();
+        assert!(!first.albums.is_empty() && !first.playlists.is_empty());
+        let opened = |yt: &YouTube<Fake>| yt.album_ready(&first.albums[0].id).is_some() && yt.playlist_header_ready(&first.playlists[0].id).is_some();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !opened(&yt) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(opened(&yt), "its first album and playlist opened ahead");
+        assert!(!yt.searched("daft punk"), "while the lengths are still asked for");
+        go.send(()).unwrap();
+        assert_eq!(yt.search("daft punk").unwrap().albums, first.albums);
+    }
+
+    #[test]
     fn askers_at_once_wait_for_one_search() {
-        let answers = ["search_all", "search_songs", "search_albums", "search_artists", "queue"].map(|f| (200, fixture(f)));
-        let yt = YouTube::new(Fake::new(answers.to_vec()));
+        let yt = YouTube::new(Fake::routed(Vec::new()));
         std::thread::scope(|s| {
             for _ in 0..3 {
                 s.spawn(|| yt.search("daft punk").unwrap());
             }
         });
-        assert!(yt.http.asked.lock().unwrap().len() <= answers.len(), "one search asked");
+        assert_eq!(yt.http.searches(), 4, "one search asked");
     }
 
     #[test]
