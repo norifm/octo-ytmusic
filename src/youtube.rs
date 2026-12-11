@@ -354,10 +354,16 @@ where
     }
 }
 
-/// The image at `url` through `http`, None when it does not come.
+/// The image at `url` through `http`, square (see [`covers::square`]); None when it does not come. A
+/// video's still comes at 1280 by 720 where YouTube has it (`hq720.jpg`), whichever size was listed.
 pub fn image<H: yt::Http>(http: &H, url: &str) -> Option<Vec<u8>> {
-    let answer = run(http.send(yt::Request { url: url.to_string(), ..yt::Request::default() })).ok()?;
-    (answer.status == 200 && !answer.body.is_empty()).then_some(answer.body)
+    let fetch = |url: String| {
+        let answer = run(http.send(yt::Request { url, ..yt::Request::default() })).ok()?;
+        (answer.status == 200 && !answer.body.is_empty()).then_some(answer.body)
+    };
+    let still = url.strip_prefix("https://i.ytimg.com/vi/").and_then(|rest| rest.split_once('/')).map(|(video, _)| format!("https://i.ytimg.com/vi/{video}/hq720.jpg"));
+    let image = still.filter(|s| s != url).and_then(fetch).or_else(|| fetch(url.to_string()))?;
+    Some(crate::covers::square(image))
 }
 
 /// An audio file read in parts of at most [`yt::PART`] bytes, each one ranged request: YouTube sends a
@@ -547,6 +553,10 @@ pub mod tests {
     pub struct Fake {
         answers: Mutex<Vec<yt::Response>>,
         routed: bool,
+        /// Routed, the pages answering a `browse` of these ids (`id` or `id params`), and the fixtures
+        /// a search is answered from (`search_typo` for `search_typo_all`...) when not "daft punk"'s.
+        pub pages: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        searches: Option<&'static str>,
         /// Holds a routed queue's answer until it is sent a go.
         pub queue_held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         pub asked: Mutex<Vec<yt::Request>>,
@@ -563,30 +573,46 @@ pub mod tests {
             Fake { routed: true, ..Fake::new(rest) }
         }
 
+        /// This fake, its searches answered from the fixtures named `prefix`_all, _songs, _artists.
+        pub fn searching(self, prefix: &'static str) -> Fake {
+            Fake { searches: Some(prefix), ..self }
+        }
+
         /// How many searches were asked for.
         pub fn searches(&self) -> usize {
             self.asked.lock().unwrap().iter().filter(|r| r.url.contains("/v1/search")).count()
         }
 
-        fn route(request: &yt::Request) -> Option<&'static str> {
+        /// The answer a routed request gets, by its fixture's name or from [`Fake::pages`].
+        fn route(&self, request: &yt::Request) -> Option<Vec<u8>> {
             let body: serde_json::Value = serde_json::from_str(request.body.as_deref()?).ok()?;
             let field = |name: &str| body[name].as_str().unwrap_or_default().to_string();
+            let page = [format!("{} {}", field("browseId"), field("params")), field("browseId")].into_iter().find_map(|k| self.pages.lock().unwrap().get(&k).cloned());
+            if page.is_some() {
+                return page;
+            }
             if request.url.contains("/v1/search") {
-                return Some(match field("params").as_str() {
-                    "" => "search_all",
-                    "EgWKAQIIAWoKEAkQBRAKEAMQBA==" => "search_songs",
-                    "EgWKAQIYAWoKEAkQBRAKEAMQBA==" => "search_albums",
-                    _ => "search_artists",
+                let kind = match field("params").as_str() {
+                    "" => "all",
+                    "EgWKAQIIAWoKEAkQBRAKEAMQBA==" => "songs",
+                    "EgWKAQIYAWoKEAkQBRAKEAMQBA==" => "albums",
+                    _ => "artists",
+                };
+                return Some(match self.searches {
+                    Some(_) if kind == "albums" => b"{}".to_vec(),
+                    Some(prefix) => fixture(&format!("{prefix}_{kind}")),
+                    None => fixture(&format!("search_{kind}")),
                 });
             }
             if request.url.contains("/music/get_search_suggestions") {
-                return Some("suggestions");
+                return Some(fixture("suggestions"));
             }
             if request.url.contains("/music/get_queue") {
-                return Some("queue");
+                return Some(fixture("queue"));
             }
             let browsed = field("browseId");
-            (request.url.contains("/v1/browse") && browsed.starts_with("MPREb")).then_some("album").or_else(|| (request.url.contains("/v1/browse") && browsed.starts_with("VL")).then_some("playlist"))
+            let name = (request.url.contains("/v1/browse") && browsed.starts_with("MPREb")).then_some("album").or_else(|| (request.url.contains("/v1/browse") && browsed.starts_with("VL")).then_some("playlist"));
+            name.map(fixture)
         }
     }
 
@@ -594,13 +620,13 @@ pub mod tests {
         type Error = String;
 
         fn send(&self, request: yt::Request) -> impl Future<Output = Result<yt::Response, String>> + Send {
-            let routed = Fake::route(&request).filter(|_| self.routed);
-            if routed == Some("queue") {
+            let routed = if self.routed { self.route(&request) } else { None };
+            if routed.is_some() && request.url.contains("/music/get_queue") {
                 if let Some(held) = &*self.queue_held.lock().unwrap() {
                     held.recv().ok();
                 }
             }
-            let routed = routed.map(|name| yt::Response { status: 200, body: fixture(name), set_cookies: Vec::new() });
+            let routed = routed.map(|body| yt::Response { status: 200, body, set_cookies: Vec::new() });
             self.asked.lock().unwrap().push(request);
             std::future::ready(routed.or_else(|| self.answers.lock().unwrap().pop()).ok_or_else(|| "no answer left".to_string()))
         }
@@ -689,6 +715,28 @@ pub mod tests {
         go.send(()).unwrap();
         let whole = yt.search_songs("daft punk", Duration::from_secs(5)).unwrap();
         assert_eq!(whole.songs.len(), first.songs.len(), "the whole search, every song");
+    }
+
+    /// A video's still is asked for at 1280 by 720 first, then as listed when YouTube has no such size;
+    /// either way it comes square. Another image is asked for as it is.
+    #[test]
+    fn a_video_still_comes_at_its_largest_and_square() {
+        let mut wide = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut wide).encode_image(&image::RgbImage::new(160, 90)).unwrap();
+        let listed = "https://i.ytimg.com/vi/abc/hqdefault.jpg?sqp=x";
+        let asked = |answers: Vec<(u16, Vec<u8>)>, url: &str| {
+            let fake = Fake::new(answers);
+            let square = image(&fake, url).map(|i| {
+                let decoded = ::image::load_from_memory(&i).unwrap();
+                decoded.width() == decoded.height()
+            });
+            let urls: Vec<String> = fake.asked.lock().unwrap().iter().map(|r| r.url.clone()).collect();
+            (square, urls)
+        };
+        assert_eq!(asked(vec![(200, wide.clone())], listed), (Some(true), vec!["https://i.ytimg.com/vi/abc/hq720.jpg".to_string()]));
+        assert_eq!(asked(vec![(404, Vec::new()), (200, wide.clone())], listed), (Some(true), vec!["https://i.ytimg.com/vi/abc/hq720.jpg".to_string(), listed.to_string()]));
+        let cover = "https://lh3.googleusercontent.com/x=w640-h640-p-l80-rj";
+        assert_eq!(asked(vec![(200, wide)], cover).1, [cover]);
     }
 
     #[test]

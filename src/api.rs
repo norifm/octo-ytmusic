@@ -219,6 +219,20 @@ where
         });
     }
 
+    /// The ids of the channels among `artists` that are another of them under the same name (see
+    /// [`YouTube::channel_of`]): their videos are on that artist's page, so it is listed alone. Only
+    /// artists sharing a name are opened, side by side.
+    fn linked_channels(&self, artists: &[yt::Artist]) -> HashSet<String> {
+        let shares_name = |a: &yt::Artist| artists.iter().any(|b| b.id != a.id && b.name.to_lowercase() == a.name.to_lowercase());
+        std::thread::scope(|scope| {
+            let looking: Vec<_> = artists.iter().filter(|a| shares_name(a)).map(|a| scope.spawn(|| {
+                let page = self.youtube.artist(&a.id).ok()?;
+                Some(self.youtube.channel_of(&page)?.artist.id)
+            })).collect();
+            looking.into_iter().filter_map(|l| l.join().ok().flatten()).collect()
+        })
+    }
+
     /// Each of `ids` as `ready` has it: waited for until all are there, or [`Api::count_wait`]. One not
     /// kept nor being asked for is asked by `open` on a thread of its own, and kept for next time.
     fn when_ready<T>(&self, ids: &[String], ready: impl Fn(&str) -> Option<Option<T>>, open: fn(&YouTube<H>, &str)) -> Vec<Option<T>> {
@@ -263,7 +277,9 @@ where
             Route::SearchArtists(q) => {
                 // An artist whose picture the search has not come with yet is given one looked up when
                 // it is shown.
-                let artists: Vec<ArtistRef> = self.youtube.search_first(&q)?.artists.iter().map(|a| ArtistRef {
+                let found = self.youtube.search_first(&q)?.artists;
+                let linked = self.linked_channels(&found);
+                let artists: Vec<ArtistRef> = found.iter().filter(|a| !linked.contains(&a.id)).map(|a| ArtistRef {
                     picture: Some(a.thumbnail.as_deref().map_or_else(|| hex(&format!("{ARTIST_PICTURE}{}", a.id)), |t| self.cover_id(t, &[ARTIST_PX]))),
                     ..self.artist_ref(&a.id, &a.name, None)
                 }).collect();
@@ -619,6 +635,39 @@ mod tests {
         assert_eq!(opened["data"]["items"].as_array().map(Vec::len), Some(1));
         assert_eq!(opened["data"]["items"][0]["item"]["id"], video["id"]);
         assert_eq!(opened["data"]["cover"], album["cover"]);
+    }
+
+    /// A search finding an artist and the channel of the same name whose videos are its (a release's
+    /// title in one) lists the artist alone.
+    #[test]
+    fn a_search_lists_an_artist_without_its_channel() {
+        const ARTIST: &str = "UCDRpiXyw9PHsm_YS0wOqRcQ";
+        const CHANNEL: &str = "UCaUbhZHASlYW9TlrKt1rLYg";
+        let edit = |name: &str, at: &[(&str, &str)]| {
+            let mut v: Value = serde_json::from_slice(&fixture(name)).unwrap();
+            for (pointer, text) in at {
+                *v.pointer_mut(pointer).unwrap() = json!(text);
+            }
+            v.to_string().into_bytes()
+        };
+        let shelf = "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents";
+        let artist = edit("artist", &[("/header/musicImmersiveHeaderRenderer/title/runs/0/text", "Maphra"), (&format!("{shelf}/1/musicCarouselShelfRenderer/contents/0/musicTwoRowItemRenderer/title/runs/0/text"), "Kill or be Killed")]);
+        let channel = edit("artist_channel", &[("/header/musicVisualHeaderRenderer/title/runs/0/text", "MAPHRA")]);
+        let videos = edit("artist_channel_videos", &[(&format!("{shelf}/0/gridRenderer/items/0/musicTwoRowItemRenderer/title/runs/0/text"), "Jutes - Kill or be Killed (MAPHRA Vocal Cover)")]);
+        let more: Value = serde_json::from_slice(&fixture("artist_channel")).unwrap();
+        let more = more.pointer(&format!("{shelf}/0/musicCarouselShelfRenderer/header/musicCarouselShelfBasicHeaderRenderer/moreContentButton/buttonRenderer/navigationEndpoint/browseEndpoint")).unwrap();
+        let all_videos = format!("{} {}", more["browseId"].as_str().unwrap(), more["params"].as_str().unwrap());
+        let searched = |videos: Vec<u8>| {
+            let fake = Fake::routed(Vec::new()).searching("search_typo");
+            fake.pages.lock().unwrap().extend([(ARTIST.to_string(), artist.clone()), (CHANNEL.to_string(), channel.clone()), (all_videos.clone(), videos)]);
+            let api = Api::new(YouTube::new(fake), None, Covers::new(), Ids::open(scratch("search-linked")).unwrap(), HashSet::new());
+            let artists = ok(&api, "/search/", "a=mahpra")["data"]["artists"]["items"].clone();
+            artists.as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect::<Vec<String>>()
+        };
+        let names = searched(videos);
+        assert!(names.contains(&"Maphra".to_string()) && !names.contains(&"MAPHRA".to_string()), "{names:?}");
+        let names = searched(fixture("artist_channel_videos"));
+        assert!(names.contains(&"Maphra".to_string()) && names.contains(&"MAPHRA".to_string()), "a channel only named alike stays: {names:?}");
     }
 
     #[test]

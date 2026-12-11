@@ -24,6 +24,27 @@ pub fn url(base: &str, px: u32) -> String {
     yt::thumbnail_url(base, px).replace("-l90-", &format!("-l{QUALITY}-"))
 }
 
+/// JPEG quality a cropped cover is written at.
+const CROPPED_QUALITY: u8 = 85;
+
+/// `image` cut to the square at its middle, as a JPEG: a video's still is 16:9, and a client cropping
+/// it itself loses its corners, where octo-fiesta marks a cover not yet downloaded. A square image,
+/// or one that is not a JPEG it can read, comes as it is.
+pub fn square(image: Vec<u8>) -> Vec<u8> {
+    let Ok(decoded) = image::load_from_memory_with_format(&image, image::ImageFormat::Jpeg) else { return image };
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == h {
+        return image;
+    }
+    let side = w.min(h);
+    let cropped = decoded.crop_imm((w - side) / 2, (h - side) / 2, side, side).into_rgb8();
+    let mut out = Vec::new();
+    match image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, CROPPED_QUALITY).encode_image(&cropped) {
+        Ok(()) => out,
+        Err(_) => image,
+    }
+}
+
 /// Fetches an image by URL; None when it does not come.
 pub type Fetch = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
 
@@ -146,6 +167,25 @@ mod tests {
         assert!(covers.get("0").is_none() && covers.get("1").is_some() && covers.get("4").is_some(), "the oldest let go past the bound");
         covers.warm("x".into());
         assert!(covers.get("x").is_none(), "without workers nothing is fetched ahead");
+    }
+
+    /// A 16:9 still becomes its middle square, its sides cut off; a square cover and what is not a
+    /// JPEG stay as they are.
+    #[test]
+    fn a_wide_cover_is_cut_to_its_middle_square() {
+        let jpeg = |img: image::RgbImage| {
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95).encode_image(&img).unwrap();
+            out
+        };
+        // Red sides around a white middle.
+        let wide = jpeg(image::RgbImage::from_fn(160, 90, |x, _| if (35..125).contains(&x) { image::Rgb([255, 255, 255]) } else { image::Rgb([255, 0, 0]) }));
+        let cut = image::load_from_memory(&square(wide)).unwrap().into_rgb8();
+        assert_eq!(cut.dimensions(), (90, 90));
+        assert!(cut.pixels().all(|p| p.0.iter().all(|&c| c > 200)), "only the middle is left");
+        let already = jpeg(image::RgbImage::new(64, 64));
+        assert_eq!(square(already.clone()), already);
+        assert_eq!(square(b"not an image".to_vec()), b"not an image");
     }
 
     #[test]
