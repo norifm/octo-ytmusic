@@ -209,13 +209,21 @@ where
     }
 
     /// Stock octo-fiesta asks each category separately. Share one suggestion request.
-    pub fn preview(&self, query: &str) -> yt::SearchResults {
+    pub fn preview(self: &Arc<Self>, query: &str) -> yt::SearchResults {
         let q = key(query);
-        self.previews.get_or(&q, || Ok(run(self.tube.search_preview(&self.http, self.suggestions(&q)?)))).ok().flatten().unwrap_or_default()
+        self.previews.get_or(&q, || {
+            let found = run(self.tube.search_preview(&self.http, self.suggestions(&q)?));
+            // Share the overview with the full search while it checks artist credits.
+            if let Some(id) = found.as_ref().and_then(|p| p.preview_artist(&q)) {
+                let (me, id) = (Arc::clone(self), id.to_string());
+                std::thread::spawn(move || me.artist_summary(&id));
+            }
+            Ok(found)
+        }).ok().flatten().unwrap_or_default()
     }
 
-    /// Searches YouTube Music's first suggestion for `typed` (the search being typed) ahead, unless
-    /// it is what was typed: once it is typed out, it is found at once. Its albums and playlists are
+    /// Searches YouTube Music's first suggestion for `typed` (the search being typed) ahead when
+    /// it extends the query: once it is typed out, it is found at once. Its albums and playlists are
     /// not opened (they are once it is asked for): most guesses never are, and a search's pages are
     /// most of its work.
     pub fn guess(self: &Arc<Self>, typed: &str) {
@@ -224,7 +232,7 @@ where
             return;
         }
         let Ok(suggested) = self.suggestions(&q) else { return };
-        if let Some(guess) = suggested.queries.into_iter().next().filter(|g| key(g) != q) {
+        if let Some(guess) = suggested.queries.first().map(|g| key(g)).filter(|g| g.len() > q.len() && g.starts_with(&q)) {
             let _ = self.searched_for(&guess, false);
         }
     }
@@ -897,6 +905,13 @@ pub mod tests {
         let preview = yt.preview("pink flo");
         assert_eq!(preview.artists[0].name, "PINK FLOYD");
         assert_eq!(yt.http.asked.lock().unwrap().iter().filter(|r| r.url.contains("get_search_suggestions")).count(), 1);
+    }
+
+    #[test]
+    fn a_guess_must_extend_what_was_typed() {
+        let yt = YouTube::new(Fake::routed(Vec::new()));
+        yt.guess("maphra");
+        assert_eq!(yt.http.searches(), 0, "an unrelated suggestion cannot complete the query");
     }
 
     #[test]

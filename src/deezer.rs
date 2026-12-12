@@ -34,7 +34,22 @@ pub struct AlbumFacts {
     pub songs: Vec<(String, u32, SongFacts)>,
 }
 
+/// The search started from a release card. The album page must confirm the query.
+pub struct AlbumSearch<'a> {
+    path: String,
+    answer: Box<dyn FnOnce() -> Option<Value> + 'a>,
+}
+
+fn album_artist(album: &yt::Album) -> &str {
+    album.artists.first().map_or(album.artist.as_str(), |a| &a.name)
+}
+
+fn album_path(artist: &str, title: &str) -> String {
+    format!("/search/album?q={}&limit=15", query(&[("artist", artist), ("album", title)]))
+}
+
 pub struct Deezer<H> {
+    listed: Kept<String, String, 512>,
     pub(crate) http: H,
     songs: Kept<String, Option<SongFacts>>,
     albums: Kept<String, Option<AlbumFacts>>,
@@ -45,7 +60,7 @@ where
     H::Error: std::fmt::Display,
 {
     pub fn new(http: H) -> Self {
-        Deezer { http, songs: Kept::new(), albums: Kept::new() }
+        Deezer { http, listed: Kept::new(), songs: Kept::new(), albums: Kept::new() }
     }
 
     /// Song `title` by `artist`, `seconds` long, on `album` if Deezer has it there.
@@ -54,10 +69,26 @@ where
         self.songs.get_or(&key, || Ok(self.find_song(artist, title, album, seconds))).ok().flatten()
     }
 
+    pub fn list_album(&self, album: &yt::Album) {
+        let artist = album_artist(album);
+        if !artist.is_empty() && !album.title.is_empty() {
+            let _ = self.listed.get_or(&album.id, || Ok(album_path(artist, &album.title)));
+        }
+    }
+
+    pub fn start_album(&self, id: &String) -> Option<AlbumSearch<'_>> {
+        let path = self.listed.ready(id)?;
+        Some(AlbumSearch { answer: Box::new(self.request(&path)), path })
+    }
+
+    pub fn album_facts(&self, album: &yt::Album, count: usize, started: Option<AlbumSearch<'_>>) -> Option<AlbumFacts> {
+        self.album(album_artist(album), &album.title, count, started)
+    }
+
     /// Album `title` by `artist` with `count` songs.
-    pub fn album(&self, artist: &str, title: &str, count: usize) -> Option<AlbumFacts> {
+    fn album(&self, artist: &str, title: &str, count: usize, started: Option<AlbumSearch<'_>>) -> Option<AlbumFacts> {
         let key = format!("{artist}\t{title}\t{count}");
-        self.albums.get_or(&key, || Ok(self.find_album(artist, title, count))).ok().flatten()
+        self.albums.get_or(&key, || Ok(self.find_album(artist, title, count, started))).ok().flatten()
     }
 
     fn find_song(&self, artist: &str, title: &str, album: Option<&str>, seconds: u32) -> Option<SongFacts> {
@@ -73,14 +104,19 @@ where
         Some(SongFacts { release_date: track.get("release_date").and_then(Value::as_str).map(String::from), ..song_facts(&track) })
     }
 
-    fn find_album(&self, artist: &str, title: &str, count: usize) -> Option<AlbumFacts> {
-        let found = self.get(&format!("/search/album?q={}&limit=15", query(&[("artist", artist), ("album", title)])))?;
+    fn find_album(&self, artist: &str, title: &str, count: usize, started: Option<AlbumSearch<'_>>) -> Option<AlbumFacts> {
+        let path = album_path(artist, title);
+        let found = match started {
+            Some(search) if search.path.eq_ignore_ascii_case(&path) => (search.answer)()?,
+            _ => self.get(&path)?,
+        };
         let id = found.get("data")?.as_array()?.iter()
             .filter(|a| same(str_at(a, "/artist/name"), artist) && same(str_at(a, "/title"), title))
             .min_by_key(|a| a.get("nb_tracks").and_then(Value::as_u64).map_or(u64::MAX, |n| n.abs_diff(count as u64)))?
             .get("id")?.as_i64()?;
-        let album = self.get(&format!("/album/{id}"))?;
-        let tracks = self.get(&format!("/album/{id}/tracks?limit=300"))?;
+        let album = self.request(&format!("/album/{id}"));
+        let tracks = self.request(&format!("/album/{id}/tracks?limit=300"));
+        let (album, tracks) = (album()?, tracks()?);
         let songs = tracks.get("data")?.as_array()?.iter()
             .filter_map(|t| Some((t.get("title")?.as_str()?.to_string(), t.get("duration")?.as_u64()? as u32, song_facts(t))))
             .collect();
@@ -89,10 +125,18 @@ where
     }
 
     fn get(&self, path: &str) -> Option<Value> {
-        let answer = run(self.http.send(yt::Request { url: format!("{API}{path}"), ..yt::Request::default() })).ok()?;
-        let v: Value = serde_json::from_slice(&answer.body).ok().filter(|_| answer.status == 200)?;
-        // Deezer answers its errors (quota, no such id) with 200 and an `error` object.
-        v.get("error").is_none().then_some(v)
+        self.request(path)()
+    }
+
+    /// Wire starts the request on send. Read its reply when the other requests are out.
+    fn request(&self, path: &str) -> impl FnOnce() -> Option<Value> + '_ {
+        let pending = self.http.send(yt::Request { url: format!("{API}{path}"), ..yt::Request::default() });
+        move || {
+            let answer = run(pending).ok()?;
+            let v: Value = serde_json::from_slice(&answer.body).ok().filter(|_| answer.status == 200)?;
+            // Deezer also returns quota errors as HTTP 200.
+            v.get("error").is_none().then_some(v)
+        }
     }
 }
 
@@ -175,6 +219,47 @@ mod tests {
     }
 
     #[test]
+    fn album_page_confirms_the_release_card() {
+        for title in ["B", "b", "Another edition"] {
+            let search = r#"{"data":[{"id":8,"title":"B","artist":{"name":"A"}}]}"#;
+            let mut replies = vec![search, "{}", r#"{"data":[]}"#];
+            if title == "Another edition" {
+                replies.insert(0, r#"{"data":[]}"#);
+            }
+            let deezer = Deezer::new(answers(&replies));
+            let card = yt::Album { id: "MPREb_1".into(), artist: "A".into(), title: title.into(), ..Default::default() };
+            deezer.list_album(&card);
+            assert!(deezer.http.asked.lock().unwrap().is_empty());
+            let started = deezer.start_album(&card.id);
+            assert_eq!(deezer.http.asked.lock().unwrap().len(), 1);
+            assert!(deezer.album("A", "B", 1, started).is_some());
+            assert_eq!(deezer.http.asked.lock().unwrap().len(), replies.len());
+        }
+    }
+
+    #[test]
+    fn album_and_disc_numbers_start_together() {
+        struct Together(Fake);
+        impl yt::Http for Together {
+            type Error = String;
+
+            fn send(&self, request: yt::Request) -> impl std::future::Future<Output = Result<yt::Response, String>> + Send {
+                let album = request.url.ends_with("/album/8");
+                let response = self.0.send(request);
+                async move {
+                    if album {
+                        assert_eq!(self.0.asked.lock().unwrap().len(), 3, "the tracks must already be in flight");
+                    }
+                    response.await
+                }
+            }
+        }
+        let search = r#"{"data":[{"id":8,"title":"B","artist":{"name":"A"}}]}"#;
+        let deezer = Deezer::new(Together(answers(&[search, "{}", r#"{"data":[]}"#])));
+        assert!(deezer.album("A", "B", 1, None).is_some());
+    }
+
+    #[test]
     fn an_album_by_its_title_and_count_with_its_songs() {
         let search = r#"{"data":[
             {"id":9,"title":"Random Access Memories (10th Anniversary Edition)","nb_tracks":22,"artist":{"name":"Daft Punk"}},
@@ -184,7 +269,7 @@ mod tests {
             {"title":"Give Life Back to Music","duration":274,"isrc":"USQX91300101","explicit_lyrics":false,"disk_number":1},
             {"title":"The Game of Love","duration":321,"isrc":"USQX91300102","explicit_lyrics":true,"disk_number":1}]}"#;
         let deezer = Deezer::new(answers(&[search, album, tracks]));
-        let facts = deezer.album("Daft Punk", "Random Access Memories", 13).unwrap();
+        let facts = deezer.album("Daft Punk", "Random Access Memories", 13, None).unwrap();
         assert_eq!((facts.upc.as_deref(), facts.release_date.as_deref()), (Some("886443927087"), Some("2013-05-17")));
         assert_eq!(facts.song(0, "Give Life Back to Music", 275).and_then(|s| s.isrc.as_deref()), Some("USQX91300101"));
         assert_eq!(facts.song(0, "The Game of Love", 322).map(|s| s.explicit), Some(true), "out of place: found by title");

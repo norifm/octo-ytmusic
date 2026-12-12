@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::covers::{self, Covers};
-use crate::deezer::{better_date, AlbumFacts, Deezer, SongFacts};
+use crate::deezer::{better_date, Deezer, SongFacts};
 use crate::ids::{Ids, Kind};
 use crate::youtube::{Failure, Kept, YouTube, COUNTED};
 
@@ -210,13 +210,13 @@ where
             }
             return;
         }
-        let (Some(Route::SearchAlbums(q)), Some(_)) = (route(path, query), &self.deezer) else { return };
+        let (Some(Route::SearchAlbums(q)), Some(deezer)) = (route(path, query), &self.deezer) else { return };
         let Ok(found) = self.youtube.search_first(&q) else { return };
         std::thread::scope(|scope| {
             for a in found.albums.iter().take(COUNTED) {
                 scope.spawn(|| {
                     if let Ok(page) = self.youtube.album(&a.id) {
-                        self.album_facts(&page, page.songs.iter().filter(|s| downloadable(s)).count());
+                        deezer.album_facts(&page.album, page.songs.iter().filter(|s| downloadable(s)).count(), None);
                     }
                 });
             }
@@ -246,12 +246,6 @@ where
             results[index] = pages.settled_with(&ids[index], &take).flatten();
         }
         results
-    }
-
-    /// Deezer's facts of album `page` with `count` songs, when Deezer is asked.
-    fn album_facts(&self, page: &yt::AlbumPage, count: usize) -> Option<AlbumFacts> {
-        let artist = page.album.artists.first().map_or(page.album.artist.as_str(), |a| a.name.as_str());
-        self.deezer.as_ref().and_then(|d| d.album(artist, &page.album.title, count))
     }
 
     fn routed(&self, route: Route, host: &str) -> Result<Answer<'_>, Failure> {
@@ -376,10 +370,11 @@ where
                     v["items"] = json!([{ "type": "track", "item": track }]);
                     return data(v);
                 }
+                let started = self.deezer.as_ref().filter(|_| !self.youtube.albums.ready_or_running(&id)).and_then(|d| d.start_album(&id));
                 let page = self.youtube.album(&id)?;
                 let songs: Vec<&yt::Song> = page.songs.iter().filter(|s| downloadable(s)).collect();
                 let mut album = self.album_ref(&page.album, songs.len());
-                let facts = self.album_facts(&page, songs.len());
+                let facts = self.deezer.as_ref().and_then(|d| d.album_facts(&page.album, songs.len(), started));
                 if let Some(f) = &facts {
                     album.upc = f.upc.clone();
                     album.release_date = better_date(album.release_date.as_deref(), f.release_date.as_deref());
@@ -402,6 +397,11 @@ where
             }
             Route::ArtistAlbums(n) => {
                 let (page, channel) = self.youtube.artist(&self.youtube_id(Kind::Artist, n)?)?;
+                if let Some(deezer) = &self.deezer {
+                    for album in &page.albums {
+                        deezer.list_album(album);
+                    }
+                }
                 let mut albums: Vec<AlbumRef> = page.albums.iter().map(|a| self.album_ref(a, 0)).collect();
                 albums.extend(self.video_releases(&page, channel.as_ref()));
                 Ok(Answer::Json(200, json!({ "version": "2.0", "albums": listing(albums) }).to_string()))

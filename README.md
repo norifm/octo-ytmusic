@@ -110,15 +110,21 @@ Nori sends two searches together. Stock octo-fiesta forwards the query starting 
 `nori-preview:` to this server, which strips the prefix and returns up to five matches from
 YouTube Music suggestions. The ordinary search includes Navidrome and replaces the preview
 as soon as it finishes. If suggestions have no usable matches, Nori waits for that search.
-Other Subsonic clients can keep sending one ordinary search.
+If the preview shows one artist whose name matches the query exactly, the bridge starts
+loading that artist and their releases. Other Subsonic clients can keep sending one ordinary search.
 
 ## Song details
 
 YouTube Music gives a visitor a song's explicit badge, but no ISRC, BPM, disc or full release date.
-Those are looked up on Deezer's public API (no account) for a song's details and for an album page,
-which is what octo-fiesta reads before a download; searches look up nothing. A song is matched by
-artist, title and length (within 7 seconds), preferring the one on the same album; an album by artist,
-title and song count. The ISRC is what octo-fiesta's `MUSICBRAINZ_LOOKUP` starts from, so with it
+The bridge looks up these details on Deezer's public API. You don't need a Deezer account.
+It matches songs by artist, title and length (within 7 seconds) and prefers the same album.
+It matches albums by artist, title and track count.
+
+When you open an album from an artist page, the bridge asks Deezer and YouTube Music at the same time.
+It checks the artist and title against the album page before it uses the Deezer results.
+If the card names a different edition, the bridge searches again with the album page's details.
+
+The ISRC is what octo-fiesta's `MUSICBRAINZ_LOOKUP` starts from, so with it
 downloads get their MusicBrainz ids too. A song Deezer doesn't have, or a slow answer (over 3
 seconds), leaves it as YouTube gave it.
 

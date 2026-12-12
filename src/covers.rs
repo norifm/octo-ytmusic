@@ -30,11 +30,13 @@ const CROPPED_QUALITY: u8 = 85;
 /// it itself loses its corners, where octo-fiesta marks a cover not yet downloaded. A square image,
 /// or one that is not a JPEG it can read, comes as it is.
 pub fn square(image: Vec<u8>) -> Vec<u8> {
-    let Ok(decoded) = image::load_from_memory_with_format(&image, image::ImageFormat::Jpeg) else { return image };
-    let (w, h) = (decoded.width(), decoded.height());
+    use image::ImageDecoder;
+    let Ok(jpeg) = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&image)) else { return image };
+    let (w, h) = jpeg.dimensions();
     if w == h {
         return image;
     }
+    let Ok(decoded) = image::DynamicImage::from_decoder(jpeg) else { return image };
     let side = w.min(h);
     let cropped = decoded.crop_imm((w - side) / 2, (h - side) / 2, side, side).into_rgb8();
     let mut out = Vec::new();

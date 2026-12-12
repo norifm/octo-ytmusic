@@ -45,7 +45,7 @@ fn main() {
     let wire = Wire::new();
     // Where a search's requests go: YouTube Music's (four at once, then the pages it opens ahead) and
     // the player's.
-    wire.keep_warm(&[("music.youtube.com", 12), ("www.youtube.com", 2)]);
+    wire.keep_warm(&[("music.youtube.com", 12), ("www.youtube.com", 2), ("yt3.googleusercontent.com", 1)]);
     let mut api = Api::new(YouTube::new(wire), deezer, covers, ids, failing);
     if let Ok(ms) = setting("COUNT_WAIT_MS", "").parse() {
         api.count_wait = Duration::from_millis(ms);
