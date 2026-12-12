@@ -1,14 +1,14 @@
 # octo-ytmusic
 
 YouTube Music as a provider for [octo-fiesta](https://github.com/V1ck3s/octo-fiesta), with no
-changes to octo-fiesta. It needs no account and no fork.
+changes to octo-fiesta. It needs no fork, and no account unless you want your own Home and library.
 
 Point octo-fiesta's SquidWTF provider at this server as a Tidal instance. You can search for
 songs, albums, artists and playlists and download songs to your library.
 
 The server uses [innertube-music](https://github.com/filipton/innertube-music), the same crate as
-nori's YouTube Music plugin. It browses YouTube Music as a visitor. Everyone on the server gets the
-same regional picks.
+nori's YouTube Music plugin. It browses YouTube Music as a visitor, so everyone on the server gets
+the same regional picks, until you [sign in](#sign-in-to-youtube-music) on its account page.
 
 ## Plug it in
 
@@ -21,8 +21,11 @@ services:
     restart: unless-stopped
     environment:
       YTMUSIC_COUNTRY: "${YTMUSIC_COUNTRY:-auto}"
+    ports:
+      - "8091:8091"   # the account page; leave it out to stay signed out
     volumes:
       - ./octo-ytmusic-data:/data   # ids.tsv and the covers' certificate authority
+      - ./octo-ytmusic-account:/account   # the signed-in session, apart from what octo-fiesta mounts
     networks:
       default:
         aliases: [resources.tidal.com]   # covers while browsing, see "Covers"
@@ -77,6 +80,8 @@ cargo run --release
 | `PORT` | `8090` | Port to listen on |
 | `IDS_FILE` | `ids.tsv` (`/data/ids.tsv` in the image) | Where the numeric ids it gives out are kept |
 | `YTMUSIC_COUNTRY` | `auto` | Country for Home, searches and suggestions. Use a two-letter code such as `JP` or `PL`. |
+| `ACCOUNT_PORT` | unset (`8091` in the image) | Port of the account page; unset, no page |
+| `ACCOUNT_FILE` | `account.json` (`/account/session.json` in the image) | Where the signed-in session is kept |
 | `DEEZER_LOOKUP` | `true` | `false` to look nothing up on Deezer (see "Song details") |
 | `COUNT_WAIT_MS` | `0` | How long a search waits for album and playlist track counts. Missing counts appear as zero until the pages arrive. Song lengths have a separate three-second limit. |
 | `COVERS_PORT` | unset (`443` in the image) | Port to answer `resources.tidal.com` on over TLS; unset, not at all |
@@ -95,6 +100,38 @@ By default, YouTube chooses the country. For example, to get picks from Japan, s
 
 The setting applies to everyone using this bridge. It also goes with searches and suggestions.
 YouTube can still include local picks. It leaves audio quality and playback requests unchanged.
+
+## Sign in to YouTube Music
+
+Signed in, the bridge browses YouTube Music as your account, the way nori's YouTube Music plugin
+does. Search for:
+
+- **`ytmusic:home`**: your own Home instead of everyone's.
+- **`ytmusic:library`**: your liked songs, saved albums and playlists, and the artists you follow.
+
+Your private playlists open too. Downloads stay signed out, so a song plays from the same
+source either way.
+
+Open the account page, `http://<server>:8091`, and follow its three steps:
+
+1. Open a private window and sign in at `music.youtube.com`.
+2. Open the developer tools (F12), choose **Network** and reload. Choose any request to
+   `music.youtube.com` and copy its **Cookie** request header. A `cookies.txt` export works too.
+3. Paste it on the page and choose **Sign in**. Then close the private window without signing out.
+   Signing out there ends the session the bridge uses.
+
+The page names the account once YouTube accepts the cookies. The bridge keeps the session in
+`/account/session.json` and renews its cookies the way a browser does, so it stays signed in
+across restarts. Nothing else needs to run. If YouTube ends the session, for example after you
+change your password, the bridge goes back to browsing as a visitor. The page then asks you
+to sign in again. **Sign out** on the page forgets the session. Your Google account stays signed in
+everywhere else.
+
+The bridge has one account. Everyone who uses it browses as that account, so only sign in on a
+server of your own. The session gives access to the whole Google account. Keep `./octo-ytmusic-account`
+private, and publish port 8091 only on a network you trust. The page sends the cookies to the
+server over plain HTTP. To keep the page off the network, publish it as `"127.0.0.1:8091:8091"`.
+Then reach it through `ssh -L 8091:127.0.0.1:8091 <server>` at `http://127.0.0.1:8091`.
 
 ## What octo-fiesta gets
 
@@ -190,7 +227,8 @@ Artist pictures also work. Covers for songs outside the library stay blank while
 ## What it does not do
 
 - Genres: octo-fiesta reads none from a SquidWTF Tidal instance.
-- Age-restricted videos: YouTube refuses them to a visitor (403).
+- Age-restricted videos: YouTube refuses them to a visitor (403), and downloads are a visitor's
+  even when the bridge is signed in.
 - Live streams: they never end, so they are left out of every listing.
 - Track numbers for a song found by a search: 0, unless octo-fiesta read its album page first (it
   does before a download).

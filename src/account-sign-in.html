@@ -1,0 +1,8 @@
+<p>Signed in, the bridge browses YouTube Music as your account: <code>ytmusic:home</code> gives your own Home and <code>ytmusic:library</code> your library. It keeps the session across restarts, the way nori's YouTube Music plugin does.</p>
+<ol>
+<li>Open a private window and sign in at <code>music.youtube.com</code>.</li>
+<li>Open the developer tools (F12), choose <strong>Network</strong> and reload. Choose any request to <code>music.youtube.com</code> and copy its <strong>Cookie</strong> request header. A <code>cookies.txt</code> export works too.</li>
+<li>Paste it here, then close the private window. Don't sign out there: that ends the session the bridge uses.</li>
+</ol>
+<form method="post" action="/sign-in"><textarea name="cookies" required aria-label="Cookie header or cookies.txt" placeholder="SAPISID=…; SID=…; …" spellcheck="false" autocomplete="off"></textarea><button type="submit">Sign in</button></form>
+<aside><strong>One account for this bridge.</strong> Everyone who uses it browses as this account. Keep this page on a network you trust.</aside>

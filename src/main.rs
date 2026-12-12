@@ -1,7 +1,9 @@
 //! octo-ytmusic: YouTube Music behind the API of a SquidWTF Tidal instance, so an unmodified
 //! octo-fiesta (`MUSIC_SERVICE=SquidWTF`, `SQUIDWTF_SOURCE=Tidal`, `SQUIDWTF_INSTANCE=<this server>`)
-//! searches, browses and downloads from it. The server caches YouTube's answers for ten minutes.
+//! searches, browses and downloads from it. The server caches YouTube's answers for ten minutes. An
+//! account page (`ACCOUNT_PORT`) signs it in to a YouTube Music account.
 
+mod account;
 mod api;
 mod covers;
 mod deezer;
@@ -51,7 +53,16 @@ fn main() {
     // Where a search's requests go: YouTube Music's (four at once, then the pages it opens ahead) and
     // the player's.
     wire.keep_warm(&[("music.youtube.com", 12), ("www.youtube.com", 2), ("yt3.googleusercontent.com", 1)]);
-    let mut api = Api::new(YouTube::with_client(wire, tube), deezer, covers, ids, failing);
+    let youtube = YouTube::with_client(wire, tube);
+    let account = account::Account::open(Arc::clone(&youtube), PathBuf::from(setting("ACCOUNT_FILE", "account.json")));
+    account.keep_fresh();
+    if let Some(port) = env::var("ACCOUNT_PORT").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+        let at = format!("{}:{port}", setting("BIND_ADDRESS", "0.0.0.0"));
+        let server = Server::http(&at).unwrap_or_else(|e| panic!("cannot listen on {at}: {e}"));
+        eprintln!("account page on http://{at}");
+        std::thread::spawn(move || account::serve(&server, &account));
+    }
+    let mut api = Api::new(youtube, deezer, covers, ids, failing);
     if let Ok(ms) = setting("COUNT_WAIT_MS", "").parse() {
         api.count_wait = Duration::from_millis(ms);
     }

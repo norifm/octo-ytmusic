@@ -1,7 +1,4 @@
 target
 ids.tsv
+account.json
 .git
-
-.octo-ytmusic
-client_secret*.json
-google-client.json

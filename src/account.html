@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube Music account · octo-ytmusic</title>
+<style>
+:root { color-scheme:light dark; font:16px/1.55 system-ui,sans-serif; color:#25251e; background:#f7f6f1; --dim:#605f53; --accent:#315c42; --line:#d5d5c9 }
+body { margin:0; display:grid; min-height:100svh; place-items:center }
+main { width:min(30rem,88vw); padding:2rem 0 }
+header { display:flex; gap:.7em; align-items:center; font-weight:650; color:var(--accent) }
+svg { width:2.1rem; height:2.1rem }
+h1 { font:600 clamp(2.2rem,7vw,3rem)/1.08 Georgia,serif; letter-spacing:-.035em; margin:1.75rem 0 1rem }
+p { color:var(--dim); margin:0 0 1.25rem }
+aside { border-block:1px solid var(--line); padding:1rem 0; margin:1.5rem 0 }
+ol { color:var(--dim); padding-left:1.2rem; margin:0 0 1.25rem }
+li + li { margin-top:.4rem }
+textarea { box-sizing:border-box; width:100%; min-height:7rem; font:.85rem/1.4 ui-monospace,monospace; color:inherit; background:transparent; border:1px solid var(--line); border-radius:.6rem; padding:.7rem; margin:0 0 1rem; resize:vertical }
+button { font:inherit; font-weight:600; color:white; background:var(--accent); border:none; border-radius:2rem; padding:.85rem 1.5rem; cursor:pointer }
+button:focus-visible { outline:3px solid currentColor; outline-offset:-6px }
+[role=alert]:empty { display:none }
+[role=alert] { color:#b53f23; font-weight:600 }
+@media(prefers-color-scheme:dark) { :root { background:#181b18; color:#faf8ee; --dim:#c4c6bc; --accent:#b4d7b8; --line:#454a40 } button { color:#132719 } [role=alert] { color:#ffb5a2 } }
+</style>
+<main>
+<header><svg viewBox="0 0 32 32" aria-hidden="true" fill="currentColor"><circle cx="7" cy="23" r="5"/><circle cx="23" cy="19" r="5"/><path d="M9 23V7l16-4v16h3V0L6 5v18zM9 10l16-4v4L9 14z"/></svg>octo-ytmusic</header>
+<h1>{title}</h1>
+<p role="alert">{notice}</p>
+{body}
+</main>
+</html>

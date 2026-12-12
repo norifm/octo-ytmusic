@@ -1,5 +1,6 @@
-//! YouTube Music through innertube-music, signed out, with its answers kept a while: octo-fiesta asks
-//! the same search three times (songs, albums, artists) and the same album or artist several times.
+//! YouTube Music through innertube-music, as a visitor or as the account signed in on the account page
+//! (account.rs), with its answers kept a while: octo-fiesta asks the same search three times (songs,
+//! albums, artists) and the same album or artist several times.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -11,8 +12,15 @@ use std::time::{Duration, Instant};
 
 use innertube_music as yt;
 
-/// Stock octo-fiesta forwards search text but has no route for a provider's Home.
+/// Stock octo-fiesta forwards search text but has no route for a provider's Home or library.
 const HOME: &str = "ytmusic:home";
+/// The signed-in account's library: liked songs, saved albums and playlists, subscribed artists.
+const LIBRARY: &str = "ytmusic:library";
+
+/// Whether `query` (a [`key`]) names one of the provider's own pages rather than a search.
+fn special(query: &str) -> bool {
+    matches!(query, HOME | LIBRARY)
+}
 
 pub fn client(country: &str) -> Result<yt::InnerTube, &'static str> {
     let country = country.trim();
@@ -70,8 +78,7 @@ impl<E: std::fmt::Display> From<yt::Error<E>> for Failure {
             yt::Error::Transport(e) => Failure::Upstream(e.to_string()),
             yt::Error::Status(status) => Failure::Upstream(format!("YouTube answered {status}")),
             yt::Error::Parse(reason) => Failure::Upstream(format!("unexpected answer: {reason}")),
-            // Account errors; this server never signs in.
-            yt::Error::SignedOut | yt::Error::Refused | yt::Error::Unchanged(_) => Failure::Upstream("YouTube refused a signed-out request".into()),
+            yt::Error::SignedOut | yt::Error::Refused | yt::Error::Unchanged(_) => Failure::Upstream("YouTube refused the account's session".into()),
         }
     }
 }
@@ -136,6 +143,11 @@ impl<K: Eq + Hash + Clone, V: Clone, const MAX: usize> Kept<K, V, MAX> {
         self.ready_with(key, V::clone)
     }
 
+    /// Lets `key`'s answer go: the next caller asks anew. One being asked still reaches its waiters.
+    pub fn forget(&self, key: &K) {
+        self.0.lock().unwrap().remove(key);
+    }
+
     pub(crate) fn ready_or_running(&self, key: &K) -> bool {
         self.0.lock().unwrap().get(key).is_some_and(|slot| {
             slot.get().is_none_or(|(at, result)| result.is_ok() && at.elapsed() < KEEP)
@@ -198,7 +210,7 @@ struct Firsts {
 
 pub struct YouTube<H> {
     pub(crate) http: H,
-    tube: yt::InnerTube,
+    pub(crate) tube: yt::InnerTube,
     searches: Kept<String, yt::SearchResults>,
     suggestions: Kept<String, yt::Suggestions, 64>,
     previews: Kept<String, Option<yt::SearchResults>, 64>,
@@ -238,7 +250,7 @@ where
     /// Stock octo-fiesta asks each category separately. Share one suggestion request.
     pub fn preview(self: &Arc<Self>, query: &str) -> yt::SearchResults {
         let q = key(query);
-        if q == HOME {
+        if special(&q) {
             return yt::SearchResults::default();
         }
         self.previews.get_or(&q, || {
@@ -258,7 +270,7 @@ where
     /// most of its work.
     pub fn guess(self: &Arc<Self>, typed: &str) {
         let q = key(typed);
-        if q == HOME || self.searches.ready_with(&q, |_| ()).is_some() {
+        if special(&q) || self.searches.ready_with(&q, |_| ()).is_some() {
             return;
         }
         let Ok(suggested) = self.suggestions(&q) else { return };
@@ -270,8 +282,10 @@ where
     fn searched_for(self: &Arc<Self>, query: &str, ahead: bool) -> Result<yt::SearchResults, Failure> {
         let query = key(query);
         let result = self.searches.get_or(&query, || {
-            if query == HOME {
-                return Ok(home_results(run(self.tube.home(&self.http))?));
+            match query.as_str() {
+                HOME => return Ok(home_results(run(self.tube.home(&self.http))?)),
+                LIBRARY => return self.library(),
+                _ => {}
             }
             Ok(run(self.tube.search_listing(&self.http, &query, |first| self.first_found(&query, first, ahead)))?)
         });
@@ -285,7 +299,7 @@ where
     /// without their lengths and some artists without their pictures.
     pub fn search_first(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
         let query = &key(query);
-        if query == HOME {
+        if special(query) {
             return self.search(query);
         }
         if let Some(found) = self.searches.ready(query) {
@@ -348,6 +362,32 @@ where
         self.firsts.came.notify_all();
     }
 
+
+    /// The account's library, its four lists asked side by side; empty signed out.
+    fn library(&self) -> Result<yt::SearchResults, Failure> {
+        if self.tube.cookies().is_none() {
+            return Ok(yt::SearchResults::default());
+        }
+        let lost = |list| Failure::Upstream(format!("the library's {list} were not read"));
+        std::thread::scope(|scope| {
+            let songs = scope.spawn(|| Ok::<_, Failure>(run(self.tube.library_songs(&self.http))?));
+            let albums = scope.spawn(|| Ok::<_, Failure>(run(self.tube.library_albums(&self.http))?));
+            let artists = scope.spawn(|| Ok::<_, Failure>(run(self.tube.library_artists(&self.http))?));
+            let playlists = run(self.tube.library_playlists(&self.http))?;
+            Ok(yt::SearchResults {
+                songs: songs.join().map_err(|_| lost("songs"))??,
+                albums: albums.join().map_err(|_| lost("albums"))??,
+                artists: artists.join().map_err(|_| lost("artists"))??,
+                playlists,
+            })
+        })
+    }
+
+    /// Lets the account's own pages go (Home and the library) once another account, or none, browses.
+    pub fn forget_account_pages(&self) {
+        self.searches.forget(&HOME.to_string());
+        self.searches.forget(&LIBRARY.to_string());
+    }
 
     pub fn album(&self, id: &str) -> Result<yt::AlbumPage, Failure> {
         self.albums.get_or(&id.to_string(), || Ok(run(self.tube.album(&self.http, id))?))
@@ -631,9 +671,11 @@ impl Wire {
         }
         .map_err(|e| e.to_string())?;
         let status = answer.status().as_u16();
+        // A signed-in session's cookies rotate through them (innertube-music keeps them).
+        let set_cookies = answer.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()).map(String::from).collect();
         // No size limit: an audio part is 10 MiB, ureq's default limit.
         let body = answer.into_body().with_config().limit(u64::MAX).read_to_vec().map_err(|e| e.to_string())?;
-        Ok(yt::Response { status, body, set_cookies: Vec::new() })
+        Ok(yt::Response { status, body, set_cookies })
     }
 }
 
