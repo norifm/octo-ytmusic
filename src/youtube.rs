@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::io::{self, Read};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -90,77 +90,68 @@ fn traced(r: &yt::Request) -> String {
 const WARM_EVERY: Duration = Duration::from_secs(100);
 
 /// One key's answer and when it came.
-type Entry<V> = Arc<Mutex<Option<(Instant, V)>>>;
+type Entry<V> = Arc<OnceLock<(Instant, Result<V, Failure>)>>;
 
-/// Answers kept by key until they are [`KEEP`] old, and when each key last failed.
-pub struct Kept<K, V, const MAX: usize = { usize::MAX }>(Mutex<HashMap<K, Entry<V>>>, Mutex<HashMap<K, Instant>>);
+/// Callers already waiting on a request share its result, including a failure.
+/// A later request can try again immediately.
+pub struct Kept<K, V, const MAX: usize = { usize::MAX }>(Mutex<HashMap<K, Entry<V>>>);
 
 impl<K: Eq + Hash + Clone, V: Clone, const MAX: usize> Kept<K, V, MAX> {
     pub fn new() -> Self {
-        Kept(Mutex::new(HashMap::new()), Mutex::new(HashMap::new()))
+        Kept(Mutex::new(HashMap::new()))
     }
 
-    /// The kept answer when there is one and nobody is asking for it now.
     pub fn ready(&self, key: &K) -> Option<V> {
         self.ready_with(key, V::clone)
     }
 
     pub(crate) fn ready_or_running(&self, key: &K) -> bool {
         self.0.lock().unwrap().get(key).is_some_and(|slot| {
-            slot.try_lock().map_or(true, |v| v.as_ref().is_some_and(|(at, _)| at.elapsed() < KEEP))
+            slot.get().is_none_or(|(at, result)| result.is_ok() && at.elapsed() < KEEP)
         })
     }
 
     fn ready_with<T>(&self, key: &K, take: impl FnOnce(&V) -> T) -> Option<T> {
-        let slot = Arc::clone(self.0.lock().unwrap().get(key)?);
-        let slot = slot.try_lock().ok()?;
-        slot.as_ref().filter(|(at, _)| at.elapsed() < KEEP).map(|(_, v)| take(v))
+        self.settled_with(key, take).flatten()
     }
 
-    /// The kept answer, None for a key that failed less than [`FAILED_KEPT`] ago; nothing to wait for
-    /// either way.
+    /// Background counts skip recent failures. Explicit requests can still retry.
     pub fn settled_with<T>(&self, key: &K, take: impl FnOnce(&V) -> T) -> Option<Option<T>> {
-        if let Some(v) = self.ready_with(key, take) {
-            return Some(Some(v));
+        let slot = Arc::clone(self.0.lock().unwrap().get(key)?);
+        match slot.get()? {
+            (at, Ok(v)) if at.elapsed() < KEEP => Some(Some(take(v))),
+            (at, Err(_)) if at.elapsed() < FAILED_KEPT => Some(None),
+            _ => None,
         }
-        let failed = self.1.lock().unwrap().get(key).is_some_and(|at| at.elapsed() < FAILED_KEPT);
-        failed.then_some(None)
     }
 
-    /// The kept answer, else `ask`'s. A key is locked while it is asked: octo-fiesta asks for a
-    /// search's songs, albums and artists at once, and they wait for one search instead of making three.
     pub fn get_or(&self, key: &K, ask: impl FnOnce() -> Result<V, Failure>) -> Result<V, Failure> {
         let slot = {
             let mut map = self.0.lock().unwrap();
-            // Answers past their time are let go once the map has grown, unless being asked for.
             if map.len() >= PRUNE_AT && !map.contains_key(key) {
-                map.retain(|_, slot| slot.try_lock().map_or(true, |s| s.as_ref().is_some_and(|(at, _)| at.elapsed() < KEEP)));
-                self.1.lock().unwrap().retain(|_, at| at.elapsed() < FAILED_KEPT);
+                map.retain(|_, slot| slot.get().is_none_or(|(at, result)| {
+                    at.elapsed() < if result.is_ok() { KEEP } else { FAILED_KEPT }
+                }));
             }
-            // Evict the oldest idle answer. Concurrent readers may still own a slot.
             if map.len() >= MAX && !map.contains_key(key) {
                 let oldest = map.iter().filter(|(_, s)| Arc::strong_count(s) == 1)
-                    .min_by_key(|(_, s)| s.lock().unwrap().as_ref().map(|(at, _)| *at)).map(|(k, _)| k.clone());
+                    .min_by_key(|(_, s)| s.get().map(|(at, _)| *at)).map(|(k, _)| k.clone());
                 let Some(k) = oldest else {
                     drop(map);
                     return ask();
                 };
                 map.remove(&k);
-                self.1.lock().unwrap().remove(&k);
             }
-            Arc::clone(map.entry(key.clone()).or_default())
+            let slot = map.entry(key.clone()).or_default();
+            if slot.get().is_some_and(|(at, result)| result.is_err() || at.elapsed() >= KEEP) {
+                *slot = Arc::default();
+            }
+            Arc::clone(slot)
         };
-        let mut slot = slot.lock().unwrap();
-        if let Some((at, v)) = &*slot {
-            if at.elapsed() < KEEP {
-                return Ok(v.clone());
-            }
-        }
-        let v = ask().inspect_err(|_| {
-            self.1.lock().unwrap().insert(key.clone(), Instant::now());
-        })?;
-        *slot = Some((Instant::now(), v.clone()));
-        Ok(v)
+        slot.get_or_init(|| {
+            let answer = ask();
+            (Instant::now(), answer)
+        }).1.clone()
     }
 }
 
@@ -948,6 +939,32 @@ pub mod tests {
             }
         });
         assert_eq!(yt.http.searches(), 4, "one search asked");
+    }
+
+    #[test]
+    fn concurrent_asks_share_a_failure_but_a_later_search_can_succeed() {
+        let pages: Kept<&str, u8> = Kept::new();
+        let failure = Failure::Upstream("unavailable".into());
+        std::thread::scope(|scope| {
+            let first = pages.get_or(&"song", || {
+                for _ in 0..3 {
+                    let pages = &pages;
+                    let failure = &failure;
+                    scope.spawn(move || assert_eq!(pages.get_or(&"song", || Ok(2)), Err(failure.clone())));
+                }
+                // One map entry, this caller and the three waiting categories.
+                let start = Instant::now();
+                while Arc::strong_count(&pages.0.lock().unwrap()["song"]) < 5 {
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    std::thread::yield_now();
+                }
+                Err(failure.clone())
+            });
+            assert_eq!(first, Err(failure.clone()));
+        });
+        assert_eq!(pages.settled_with(&"song", |v| *v), Some(None));
+        assert_eq!(pages.get_or(&"song", || Ok(3)), Ok(3));
+        assert_eq!(pages.ready(&"song"), Some(3));
     }
 
     #[test]
