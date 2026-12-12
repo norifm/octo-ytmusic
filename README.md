@@ -82,6 +82,8 @@ cargo run --release
 | `YTMUSIC_COUNTRY` | `auto` | Country for Home, searches and suggestions. Use a two-letter code such as `JP` or `PL`. |
 | `ACCOUNT_PORT` | unset (`8091` in the image) | Port of the account page; unset, no page |
 | `ACCOUNT_FILE` | `account.json` (`/account/session.json` in the image) | Where the signed-in session is kept |
+| `SIGN_IN_BROWSER` | `firefox-esr` | The Firefox the page signs in with; it runs on Xvnc (TigerVNC) |
+| `NOVNC_DIR` | `/usr/share/novnc` | noVNC's `core` and `vendor` folders, which show the browser on the page |
 | `DEEZER_LOOKUP` | `true` | `false` to look nothing up on Deezer (see "Song details") |
 | `COUNT_WAIT_MS` | `0` | How long a search waits for album and playlist track counts. Missing counts appear as zero until the pages arrive. Song lengths have a separate three-second limit. |
 | `COVERS_PORT` | unset (`443` in the image) | Port to answer `resources.tidal.com` on over TLS; unset, not at all |
@@ -112,17 +114,17 @@ does. Search for:
 Your private playlists open too. Downloads stay signed out, so a song plays from the same
 source either way.
 
-Open the account page, `http://<server>:8091`, and follow its three steps:
+Open the account page, `http://<server>:8091`, and choose **Sign in with Google**. A Firefox
+running in the container appears on the page. Sign in there as you would on YouTube Music. Once
+YouTube Music has your account, the page goes back and names it. Firefox then stops and its profile
+is deleted. It runs only while you sign in, and nothing drives it, so Google sees an ordinary
+browser. If you don't finish within 15 minutes, the bridge closes Firefox.
 
-1. Open a private window and sign in at `music.youtube.com`.
-2. Open the developer tools (F12), choose **Network** and reload. Choose any request to
-   `music.youtube.com` and copy its **Cookie** request header. A `cookies.txt` export works too.
-3. Paste it on the page and choose **Sign in**. Then close the private window without signing out.
-   Signing out there ends the session the bridge uses.
+You can also paste a session instead: open **Paste cookies instead** on the page and follow its
+steps. They copy the Cookie header of a private window signed in to `music.youtube.com`.
 
-The page names the account once YouTube accepts the cookies. The bridge keeps the session in
-`/account/session.json` and renews its cookies the way a browser does, so it stays signed in
-across restarts. Nothing else needs to run. If YouTube ends the session, for example after you
+The bridge keeps the session in `/account/session.json` and renews its cookies the way a browser
+does, so it stays signed in across restarts. Nothing else needs to run. If YouTube ends the session, for example after you
 change your password, the bridge goes back to browsing as a visitor. The page then asks you
 to sign in again. **Sign out** on the page forgets the session. Your Google account stays signed in
 everywhere else.
@@ -130,8 +132,8 @@ everywhere else.
 The bridge has one account. Everyone who uses it browses as that account, so only sign in on a
 server of your own. The session gives access to the whole Google account. Keep `./octo-ytmusic-account`
 private, and publish port 8091 only on a network you trust. The page sends the cookies to the
-server over plain HTTP. To keep the page off the network, publish it as `"127.0.0.1:8091:8091"`.
-Then reach it through `ssh -L 8091:127.0.0.1:8091 <server>` at `http://127.0.0.1:8091`.
+server over plain HTTP, and so does the sign-in browser's screen, your typing included. To keep
+the page off the network, publish it as `"127.0.0.1:8091:8091"`. Then reach it through `ssh -L 8091:127.0.0.1:8091 <server>` at `http://127.0.0.1:8091`.
 
 ## What octo-fiesta gets
 

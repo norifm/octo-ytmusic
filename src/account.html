@@ -17,9 +17,13 @@ li + li { margin-top:.4rem }
 textarea { box-sizing:border-box; width:100%; min-height:7rem; font:.85rem/1.4 ui-monospace,monospace; color:inherit; background:transparent; border:1px solid var(--line); border-radius:.6rem; padding:.7rem; margin:0 0 1rem; resize:vertical }
 button { font:inherit; font-weight:600; color:white; background:var(--accent); border:none; border-radius:2rem; padding:.85rem 1.5rem; cursor:pointer }
 button:focus-visible { outline:3px solid currentColor; outline-offset:-6px }
+.small { font-size:.9rem; margin-top:.75rem }
+details { margin:1.5rem 0 0 }
+summary { cursor:pointer; color:var(--accent); font-weight:600; margin-bottom:1rem }
+details button { color:var(--accent); background:transparent; border:1px solid var(--line) }
 [role=alert]:empty { display:none }
 [role=alert] { color:#b53f23; font-weight:600 }
-@media(prefers-color-scheme:dark) { :root { background:#181b18; color:#faf8ee; --dim:#c4c6bc; --accent:#b4d7b8; --line:#454a40 } button { color:#132719 } [role=alert] { color:#ffb5a2 } }
+@media(prefers-color-scheme:dark) { :root { background:#181b18; color:#faf8ee; --dim:#c4c6bc; --accent:#b4d7b8; --line:#454a40 } button { color:#132719 } details button { color:var(--accent) } [role=alert] { color:#ffb5a2 } }
 </style>
 <main>
 <header><svg viewBox="0 0 32 32" aria-hidden="true" fill="currentColor"><circle cx="7" cy="23" r="5"/><circle cx="23" cy="19" r="5"/><path d="M9 23V7l16-4v16h3V0L6 5v18zM9 10l16-4v4L9 14z"/></svg>octo-ytmusic</header>

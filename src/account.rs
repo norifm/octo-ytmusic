@@ -1,26 +1,21 @@
 //! The YouTube account the bridge browses as, the way nori's YouTube Music plugin keeps one: a browser
-//! session's cookies, pasted on a private page, kept in a file, rotated as a browser rotates them, and
+//! session's cookies, taken from the sign-in browser (browser.rs) or pasted, kept in a file, rotated as a browser rotates them, and
 //! given up only when YouTube refuses them. Playback stays a visitor's (innertube-music's player
 //! clients never sign in).
 
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use innertube_music as yt;
 use serde::{Deserialize, Serialize};
-use tiny_http::{Method, Request, Response, Server};
 
-use crate::header;
 use crate::youtube::{run, Failure, YouTube};
 
 /// How often a signed-in session is looked at: its changed cookies saved, its rotation done when due.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
-
-/// The most a pasted session may weigh: a cookies.txt of a busy browser is a few KiB.
-const LARGEST_FORM: u64 = 256 * 1024;
 
 /// The session as kept in the file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,111 +196,6 @@ fn why<E: std::fmt::Display>(e: yt::Error<E>) -> String {
     }
 }
 
-/// What the page says after a sign-in or sign-out, named in its address so a reload shows it again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Notice {
-    SignedOut,
-    NoSession,
-    Refused,
-    Unreachable,
-}
-
-impl Notice {
-    fn code(self) -> &'static str {
-        match self {
-            Notice::SignedOut => "signed-out",
-            Notice::NoSession => "no-session",
-            Notice::Refused => "refused",
-            Notice::Unreachable => "unreachable",
-        }
-    }
-
-    fn from_query(query: &str) -> Option<Notice> {
-        let code = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "notice")?.1;
-        [Notice::SignedOut, Notice::NoSession, Notice::Refused, Notice::Unreachable].into_iter().find(|n| n.code() == code)
-    }
-
-    fn words(self) -> &'static str {
-        match self {
-            Notice::SignedOut => "Signed out. The bridge browses YouTube Music as a visitor again.",
-            Notice::NoSession => "These aren't a signed-in session's cookies. Copy them while signed in to YouTube Music.",
-            Notice::Refused => "YouTube Music didn't accept these cookies. Sign in again in a private window and copy them anew.",
-            Notice::Unreachable => "YouTube Music couldn't be reached. Try again in a moment.",
-        }
-    }
-}
-
-const PAGE: &str = include_str!("account.html");
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// The account page for `state`, with `notice` above it.
-fn page(state: &State, notice: Option<Notice>) -> String {
-    let (title, body) = match state {
-        State::SignedIn(name) => (format!("Signed in as {}", escape(name)), include_str!("account-signed-in.html")),
-        State::Ended(name) => (format!("{}'s session ended", escape(name)), include_str!("account-sign-in.html")),
-        State::SignedOut => ("Sign in to YouTube Music".to_string(), include_str!("account-sign-in.html")),
-    };
-    PAGE.replace("{title}", &title).replace("{notice}", notice.map_or("", Notice::words)).replace("{body}", body)
-}
-
-/// Whether a form came from this page: a browser names the page's origin, and another site's form
-/// is turned away.
-fn same_origin(request: &Request) -> bool {
-    let value = |name: &'static str| request.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
-    match (value("Origin"), value("Host")) {
-        (None, _) => true,
-        (Some(origin), Some(host)) => origin.split_once("://").is_some_and(|(_, at)| at.eq_ignore_ascii_case(&host)),
-        (Some(_), None) => false,
-    }
-}
-
-/// Answers the account page's requests, one at a time: a person signing in, rarely.
-pub fn serve<H: yt::Http + Send + Sync + 'static>(server: &Server, account: &Account<H>)
-where
-    H::Error: std::fmt::Display,
-{
-    for mut request in server.incoming_requests() {
-        let url = request.url().to_string();
-        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-        let response = match (request.method(), path) {
-            (Method::Get, "/") => Response::from_string(page(&account.state(), Notice::from_query(query))).with_header(header("Content-Type", "text/html; charset=utf-8")),
-            (Method::Post, "/sign-in" | "/sign-out") if !same_origin(&request) => Response::from_string("Forbidden").with_status_code(403),
-            (Method::Post, "/sign-in") => {
-                let mut form = Vec::new();
-                let read = request.as_reader().take(LARGEST_FORM).read_to_end(&mut form);
-                let cookies = form_urlencoded::parse(&form).find(|(k, _)| k == "cookies").map(|(_, v)| v.into_owned()).unwrap_or_default();
-                let notice = match read.map_err(|e| Refusal::Unreachable(e.to_string())).and_then(|_| account.sign_in(&cookies)) {
-                    Ok(_) => None,
-                    Err(Refusal::NoSession) => Some(Notice::NoSession),
-                    Err(Refusal::Refused) => Some(Notice::Refused),
-                    Err(Refusal::Unreachable(why)) => {
-                        eprintln!("account: sign-in not checked ({why})");
-                        Some(Notice::Unreachable)
-                    }
-                };
-                see_page(notice)
-            }
-            (Method::Post, "/sign-out") => {
-                account.sign_out();
-                see_page(Some(Notice::SignedOut))
-            }
-            _ => Response::from_string("Not found").with_status_code(404),
-        };
-        if let Err(e) = request.respond(response) {
-            eprintln!("account: page not sent ({e})");
-        }
-    }
-}
-
-/// Sends the browser back to the page, with `notice` on it.
-fn see_page(notice: Option<Notice>) -> Response<std::io::Cursor<Vec<u8>>> {
-    let to = notice.map_or("/".to_string(), |n| format!("/?notice={}", n.code()));
-    Response::from_string("").with_status_code(303).with_header(header("Location", &to))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,15 +293,5 @@ mod tests {
         let account = Account::open(YouTube::new(Fake::new(Vec::new())), file());
         assert_eq!(account.youtube.search("ytmusic:library").unwrap(), yt::SearchResults::default());
         assert!(account.youtube.http.asked.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn the_page_shows_the_account_and_escapes_its_name() {
-        let shown = page(&State::SignedIn("<b>Ann</b>".into()), None);
-        assert!(shown.contains("Signed in as &lt;b&gt;Ann&lt;/b&gt;"));
-        assert!(shown.contains("action=\"/sign-out\""));
-        let shown = page(&State::SignedOut, Notice::from_query("notice=refused"));
-        assert!(shown.contains("action=\"/sign-in\"") && shown.contains(Notice::Refused.words()));
-        assert_eq!(Notice::from_query("notice=other"), None);
     }
 }

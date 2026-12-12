@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · octo-ytmusic</title>
+<style>
+:root { color-scheme:light dark; font:15px/1.4 system-ui,sans-serif; color:#25251e; background:#f7f6f1; --dim:#605f53; --accent:#315c42; --line:#d5d5c9 }
+html, body { height:100%; margin:0 }
+body { display:flex; flex-direction:column }
+header { display:flex; gap:1rem; align-items:center; padding:.6rem 1rem; border-bottom:1px solid var(--line) }
+header p { flex:1; margin:0; color:var(--dim) }
+header strong { color:var(--accent) }
+button { font:inherit; font-weight:600; color:var(--accent); background:transparent; border:1px solid var(--line); border-radius:2rem; padding:.45rem 1.1rem; cursor:pointer }
+#screen { flex:1; min-height:0; background:#000 }
+@media(prefers-color-scheme:dark) { :root { background:#181b18; color:#faf8ee; --dim:#c4c6bc; --accent:#b4d7b8; --line:#454a40 } }
+</style>
+<header>
+<p><strong>octo-ytmusic</strong> · Sign in to YouTube Music below. This page goes back by itself once you're signed in.</p>
+<form method="post" action="/browser/stop"><button type="submit">Cancel</button></form>
+</header>
+<div id="screen"></div>
+<script type="module">
+import RFB from '/novnc/core/rfb.js';
+const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+const rfb = new RFB(document.getElementById('screen'), `${scheme}://${location.host}/browser/screen`);
+rfb.resizeSession = true;
+rfb.focusOnClick = true;
+rfb.addEventListener('connect', () => rfb.focus());
+const watch = setInterval(async () => {
+  const state = await fetch('/state').then(r => r.text()).catch(() => 'signing-in');
+  if (state !== 'signing-in') {
+    clearInterval(watch);
+    location.href = '/';
+  }
+}, 2000);
+</script>
+</html>

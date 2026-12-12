@@ -1,14 +1,16 @@
 //! octo-ytmusic: YouTube Music behind the API of a SquidWTF Tidal instance, so an unmodified
 //! octo-fiesta (`MUSIC_SERVICE=SquidWTF`, `SQUIDWTF_SOURCE=Tidal`, `SQUIDWTF_INSTANCE=<this server>`)
 //! searches, browses and downloads from it. The server caches YouTube's answers for ten minutes. An
-//! account page (`ACCOUNT_PORT`) signs it in to a YouTube Music account.
+//! account page (`ACCOUNT_PORT`) signs it in to a YouTube Music account in a browser it runs.
 
 mod account;
 mod api;
+mod browser;
 mod covers;
 mod deezer;
 mod ids;
 mod mp4;
+mod page;
 mod tls;
 mod youtube;
 
@@ -58,9 +60,11 @@ fn main() {
     account.keep_fresh();
     if let Some(port) = env::var("ACCOUNT_PORT").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
         let at = format!("{}:{port}", setting("BIND_ADDRESS", "0.0.0.0"));
-        let server = Server::http(&at).unwrap_or_else(|e| panic!("cannot listen on {at}: {e}"));
+        let listener = std::net::TcpListener::bind(&at).unwrap_or_else(|e| panic!("cannot listen on {at}: {e}"));
         eprintln!("account page on http://{at}");
-        std::thread::spawn(move || account::serve(&server, &account));
+        let browser = browser::SignIn::new(Arc::clone(&account), setting("SIGN_IN_BROWSER", "firefox-esr"), env::temp_dir().join("octo-ytmusic-sign-in"));
+        let page = Arc::new(page::Page { account, browser, novnc: PathBuf::from(setting("NOVNC_DIR", "/usr/share/novnc")) });
+        std::thread::spawn(move || page::serve(listener, page));
     }
     let mut api = Api::new(youtube, deezer, covers, ids, failing);
     if let Ok(ms) = setting("COUNT_WAIT_MS", "").parse() {
