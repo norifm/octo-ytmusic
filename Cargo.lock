@@ -305,7 +305,7 @@ dependencies = [
 [[package]]
 name = "innertube-music"
 version = "0.1.0"
-source = "git+https://github.com/filipton/innertube-music?rev=9244732f8bd960fee8a7a765f6003c48836730cf#9244732f8bd960fee8a7a765f6003c48836730cf"
+source = "git+https://github.com/filipton/innertube-music?rev=5868937af2c7b87d4784f58a68c5923cb4efc56c#5868937af2c7b87d4784f58a68c5923cb4efc56c"
 dependencies = [
  "serde_json",
  "sha1_smol",
@@ -440,6 +440,7 @@ dependencies = [
  "image",
  "innertube-music",
  "rcgen",
+ "ring 0.17.14",
  "serde",
  "serde_json",
  "tiny_http",

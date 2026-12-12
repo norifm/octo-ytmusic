@@ -1,2 +1,6 @@
 /target
 /ids.tsv
+
+/.octo-ytmusic/
+/client_secret*.json
+/google-client.json
