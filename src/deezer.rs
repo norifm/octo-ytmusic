@@ -52,7 +52,7 @@ pub struct Deezer<H> {
     listed: Kept<String, String, 512>,
     pub(crate) http: H,
     songs: Kept<String, Option<SongFacts>>,
-    albums: Kept<String, Option<AlbumFacts>>,
+    pub(crate) albums: Kept<String, Option<AlbumFacts>>,
 }
 
 impl<H: yt::Http + Sync> Deezer<H>
@@ -76,19 +76,16 @@ where
         }
     }
 
-    pub fn start_album(&self, id: &String) -> Option<AlbumSearch<'_>> {
-        let path = self.listed.ready(id)?;
+    pub fn start_album(&self, id: &String, hint: Option<(&str, &str)>) -> Option<AlbumSearch<'_>> {
+        let path = self.listed.ready(id).or_else(|| {
+            let (artist, title) = hint?;
+            (!artist.is_empty() && !title.is_empty()).then(|| album_path(artist, title))
+        })?;
         Some(AlbumSearch { answer: Box::new(self.request(&path)), path })
     }
 
     pub fn album_facts(&self, album: &yt::Album, count: usize, started: Option<AlbumSearch<'_>>) -> Option<AlbumFacts> {
         self.album(album_artist(album), &album.title, count, started)
-    }
-
-    /// Album `title` by `artist` with `count` songs.
-    fn album(&self, artist: &str, title: &str, count: usize, started: Option<AlbumSearch<'_>>) -> Option<AlbumFacts> {
-        let key = format!("{artist}\t{title}\t{count}");
-        self.albums.get_or(&key, || Ok(self.find_album(artist, title, count, started))).ok().flatten()
     }
 
     fn find_song(&self, artist: &str, title: &str, album: Option<&str>, seconds: u32) -> Option<SongFacts> {
@@ -104,7 +101,7 @@ where
         Some(SongFacts { release_date: track.get("release_date").and_then(Value::as_str).map(String::from), ..song_facts(&track) })
     }
 
-    fn find_album(&self, artist: &str, title: &str, count: usize, started: Option<AlbumSearch<'_>>) -> Option<AlbumFacts> {
+    fn album(&self, artist: &str, title: &str, count: usize, started: Option<AlbumSearch<'_>>) -> Option<AlbumFacts> {
         let path = album_path(artist, title);
         let found = match started {
             Some(search) if search.path.eq_ignore_ascii_case(&path) => (search.answer)()?,
@@ -230,7 +227,7 @@ mod tests {
             let card = yt::Album { id: "MPREb_1".into(), artist: "A".into(), title: title.into(), ..Default::default() };
             deezer.list_album(&card);
             assert!(deezer.http.asked.lock().unwrap().is_empty());
-            let started = deezer.start_album(&card.id);
+            let started = deezer.start_album(&card.id, None);
             assert_eq!(deezer.http.asked.lock().unwrap().len(), 1);
             assert!(deezer.album("A", "B", 1, started).is_some());
             assert_eq!(deezer.http.asked.lock().unwrap().len(), replies.len());

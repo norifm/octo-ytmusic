@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::covers::{self, Covers};
-use crate::deezer::{better_date, Deezer, SongFacts};
+use crate::deezer::{better_date, AlbumFacts, Deezer, SongFacts};
 use crate::ids::{Ids, Kind};
 use crate::youtube::{Failure, Kept, YouTube, COUNTED};
 
@@ -147,7 +147,7 @@ pub struct Api<H> {
     /// How long a search's albums and playlists wait for their song counts once its songs are found.
     pub count_wait: Duration,
     /// Where ISRCs, BPMs and release days are looked up; None to look up nothing.
-    deezer: Option<Deezer<H>>,
+    deezer: Option<Arc<Deezer<H>>>,
     ids: Ids,
     /// Songs whose stream is refused, to try a provider failure.
     failing: HashSet<String>,
@@ -186,7 +186,7 @@ where
     H::Error: std::fmt::Display,
 {
     pub fn new(youtube: Arc<YouTube<H>>, deezer: Option<Deezer<H>>, covers: Covers, ids: Ids, failing: HashSet<String>) -> Self {
-        Api { youtube, count_wait: COUNT_WAIT, deezer, covers, ids, failing, playlists: Kept::new(), listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()) }
+        Api { youtube, count_wait: COUNT_WAIT, deezer: deezer.map(Arc::new), covers, ids, failing, playlists: Kept::new(), listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()) }
     }
 
     /// The answer to `path?query`; `host` is the address octo-fiesta reached this server at.
@@ -200,9 +200,7 @@ where
         }
     }
 
-    /// Work done beside the answer to `path?query`: the albums a search finds are looked up on Deezer as
-    /// soon as their pages come, so opening one (octo-fiesta does for each cover it shows) is answered
-    /// from what was kept.
+    /// Prepare one likely completion and the leading album's credits alongside the search.
     pub fn after(&self, path: &str, query: &str) {
         if let Some(Route::SearchSongs(q)) = route(path, query) {
             if q.chars().count() >= GUESSED_FROM {
@@ -212,15 +210,42 @@ where
         }
         let (Some(Route::SearchAlbums(q)), Some(deezer)) = (route(path, query), &self.deezer) else { return };
         let Ok(found) = self.youtube.search_first(&q) else { return };
-        std::thread::scope(|scope| {
-            for a in found.albums.iter().take(COUNTED) {
-                scope.spawn(|| {
-                    if let Ok(page) = self.youtube.album(&a.id) {
-                        deezer.album_facts(&page.album, page.songs.iter().filter(|s| downloadable(s)).count(), None);
-                    }
-                });
-            }
+        if let Some(album) = found.albums.first() {
+            deezer.list_album(album);
+            let _ = Self::album(&self.youtube, deezer, &album.id, None);
+        }
+    }
+
+    /// Stock octo-fiesta asks for the album after /info to get the release credits.
+    /// Load its metadata alongside the song lookup. Only /audio opens a stream.
+    fn prepare_album(&self, album: &AlbumRef) {
+        let Some(deezer) = &self.deezer else { return };
+        let Some(id) = self.ids.youtube(Kind::Album, album.id) else { return };
+        if !id.starts_with("MPREb_") || deezer.albums.ready_or_running(&id) {
+            return;
+        }
+        let (youtube, deezer) = (Arc::clone(&self.youtube), Arc::clone(deezer));
+        let artist = album.artist.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+        let title = album.title.clone();
+        std::thread::spawn(move || {
+            let _ = Self::album(&youtube, &deezer, &id, Some((&artist, &title)));
         });
+    }
+
+    /// The search, song details and album page share one lookup per release.
+    fn album(youtube: &YouTube<H>, deezer: &Deezer<H>, id: &String, hint: Option<(&str, &str)>) -> Result<(yt::AlbumPage, Option<AlbumFacts>), Failure> {
+        let mut loaded = None;
+        let facts = deezer.albums.get_or(id, || {
+            let started = deezer.start_album(id, hint);
+            let page = loaded.insert(youtube.album(id)?);
+            let count = page.songs.iter().filter(|s| downloadable(s)).count();
+            Ok(deezer.album_facts(&page.album, count, started))
+        })?;
+        let page = match loaded {
+            Some(page) => page,
+            None => youtube.album(id)?,
+        };
+        Ok((page, facts))
     }
 
     /// Collect counts as their pages finish. With no wait, an in-flight page
@@ -326,6 +351,9 @@ where
                     Some(t) => t,
                     None => self.track(&self.youtube.song(&self.youtube_id(Kind::Song, n)?)?, None),
                 };
+                if let Some(album) = &track.album {
+                    self.prepare_album(album);
+                }
                 let album = track.album.as_ref().map(|a| a.title.clone());
                 if let Some(facts) = self.deezer.as_ref().and_then(|d| d.song(&artist_name(&track), &track.title, album.as_deref(), track.duration)) {
                     if let Some(a) = track.album.as_mut() {
@@ -370,11 +398,12 @@ where
                     v["items"] = json!([{ "type": "track", "item": track }]);
                     return data(v);
                 }
-                let started = self.deezer.as_ref().filter(|_| !self.youtube.albums.ready_or_running(&id)).and_then(|d| d.start_album(&id));
-                let page = self.youtube.album(&id)?;
+                let (page, facts) = match &self.deezer {
+                    Some(deezer) => Self::album(&self.youtube, deezer, &id, None)?,
+                    None => (self.youtube.album(&id)?, None),
+                };
                 let songs: Vec<&yt::Song> = page.songs.iter().filter(|s| downloadable(s)).collect();
                 let mut album = self.album_ref(&page.album, songs.len());
-                let facts = self.deezer.as_ref().and_then(|d| d.album_facts(&page.album, songs.len(), started));
                 if let Some(f) = &facts {
                     album.upc = f.upc.clone();
                     album.release_date = better_date(album.release_date.as_deref(), f.release_date.as_deref());
@@ -795,19 +824,43 @@ mod tests {
     }
 
     #[test]
-    fn a_search_s_albums_are_looked_up_on_deezer_once_answered() {
+    fn song_details_start_the_album_without_requesting_audio() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut http = Fake::routed(vec![]);
+        http.notice = Some(send);
+        let api = Api::new(YouTube::new(http), Some(Deezer::new(Fake::default())), Covers::new(),
+            Ids::open(scratch("info-album")).unwrap(), HashSet::new());
+        let song = yt::Song {
+            video_id: "song".into(), title: "Contact".into(), duration: 381,
+            album: Some(yt::AlbumLink { id: "MPREb_K8qWMWVqXGi".into(), name: "Random Access Memories".into() }),
+            artists: vec![yt::ArtistLink { id: "UCdaft".into(), name: "Daft Punk".into() }],
+            ..Default::default()
+        };
+        let track = api.track(&song, None);
+        let info = ok(&api, "/info/", &format!("id={}", track.id));
+        assert_eq!(info["data"]["title"], "Contact");
+        let asked = receive.recv_timeout(Duration::from_secs(2)).expect("the album should already be loading");
+        assert!(asked.contains("/browse?"));
+        let album = ok(&api, "/album/", &format!("id={}", info["data"]["album"]["id"]));
+        assert_eq!(album["data"]["title"], "Random Access Memories");
+        assert_eq!(api.youtube.http.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_looks_up_only_the_first_album_on_deezer() {
         let mut api = routed_api("search-deezer", Vec::new());
         // Deezer that never answers: each lookup is one request, and its None is kept.
-        api.deezer = Some(Deezer::new(Fake::new(Vec::new())));
-        ok(&api, "/search/", "al=daft%20punk");
+        api.deezer = Some(Arc::new(Deezer::new(Fake::new(Vec::new()))));
+        let items = ok(&api, "/search/", "al=daft%20punk")["data"]["albums"]["items"].clone();
         let asked = || api.deezer.as_ref().unwrap().http.asked.lock().unwrap().len();
         assert_eq!(asked(), 0, "not while the search is answered");
         api.after("/search/", "al=daft%20punk");
-        let looked_up = asked();
-        assert!(looked_up > 0);
-        let n = ok(&api, "/search/", "al=daft%20punk")["data"]["albums"]["items"][0]["id"].as_i64().unwrap();
-        ok(&api, "/album/", &format!("id={n}"));
-        assert_eq!(asked(), looked_up, "the album opened from what was kept");
+        assert_eq!(asked(), 1);
+        for i in 0..2 {
+            let item = &items[i];
+            ok(&api, "/album/", &format!("id={}", item["id"]));
+            assert_eq!(asked(), i + 1, "the first album is ready and the second loads on demand");
+        }
     }
 
     #[test]

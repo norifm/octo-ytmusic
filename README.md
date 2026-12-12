@@ -113,12 +113,21 @@ as soon as it finishes. If suggestions have no usable matches, Nori waits for th
 If the preview shows one artist whose name matches the query exactly, the bridge starts
 loading that artist and their releases. Other Subsonic clients can keep sending one ordinary search.
 
+Once you type three characters, the bridge checks whether YouTube Music's first suggestion
+extends your query. If it does, the bridge starts that full search. The preview and the
+ordinary search share the same suggestions. Pasting a complete query skips that head start.
+
 ## Song details
 
 YouTube Music gives a visitor a song's explicit badge, but no ISRC, BPM, disc or full release date.
 The bridge looks up these details on Deezer's public API. You don't need a Deezer account.
 It matches songs by artist, title and length (within 7 seconds) and prefers the same album.
 It matches albums by artist, title and track count.
+
+The bridge looks up credits for the first album in a search. It looks up the others when
+you open them or ask for a song's details. During playback, octo-fiesta requests song details
+and then album credits. The bridge starts both lookups together and waits for an audio
+request before it fetches any music.
 
 When you open an album from an artist page, the bridge asks Deezer and YouTube Music at the same time.
 It checks the artist and title against the album page before it uses the Deezer results.

@@ -228,7 +228,7 @@ where
     /// most of its work.
     pub fn guess(self: &Arc<Self>, typed: &str) {
         let q = key(typed);
-        if self.searches.ready_with(&q, |_| ()).is_some() || self.previews.ready_or_running(&q) {
+        if self.searches.ready_with(&q, |_| ()).is_some() {
             return;
         }
         let Ok(suggested) = self.suggestions(&q) else { return };
@@ -650,6 +650,7 @@ pub mod tests {
         /// Holds a routed queue's answer until it is sent a go.
         queue_held: Mutex<Option<Waker>>,
         pub asked: Mutex<Vec<yt::Request>>,
+        pub notice: Option<std::sync::mpsc::Sender<String>>,
     }
 
     impl Fake {
@@ -721,6 +722,9 @@ pub mod tests {
         type Error = String;
 
         fn send(&self, request: yt::Request) -> impl Future<Output = Result<yt::Response, String>> + Send {
+            if let Some(notice) = &self.notice {
+                let _ = notice.send(request.url.clone());
+            }
             let routed = if self.routed { self.route(&request) } else { None };
             let queue = routed.is_some() && request.url.contains("/music/get_queue");
             let routed = routed.map(|body| yt::Response { status: 200, body, set_cookies: Vec::new() });
@@ -900,11 +904,19 @@ pub mod tests {
 
     #[test]
     fn search_ahead_and_previews_share_the_suggestions() {
-        let yt = YouTube::new(Fake::routed(Vec::new()));
-        yt.guess("Pink Flo");
-        let preview = yt.preview("pink flo");
-        assert_eq!(preview.artists[0].name, "PINK FLOYD");
-        assert_eq!(yt.http.asked.lock().unwrap().iter().filter(|r| r.url.contains("get_search_suggestions")).count(), 1);
+        for preview_first in [true, false] {
+            let yt = YouTube::new(Fake::routed(Vec::new()));
+            if preview_first {
+                yt.preview("pink flo");
+            }
+            yt.guess("Pink Flo");
+            assert!(yt.searches.ready(&key("Pink Floyd")).is_some(), "a preview must not suppress completion");
+            assert_eq!(yt.preview("pink flo").artists[0].name, "PINK FLOYD");
+            let found = yt.search("pink floyd").unwrap();
+            assert!(!found.songs.is_empty());
+            assert_eq!(yt.http.searches(), 4, "the completion is the full search");
+            assert_eq!(yt.http.asked.lock().unwrap().iter().filter(|r| r.url.contains("get_search_suggestions")).count(), 1);
+        }
     }
 
     #[test]
