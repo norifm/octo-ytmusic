@@ -13,11 +13,6 @@ use innertube_music as yt;
 
 /// Stock octo-fiesta forwards search text but has no route for a provider's Home.
 const HOME: &str = "ytmusic:home";
-const LIKES: &str = "ytmusic:likes";
-
-fn special(query: &str) -> bool {
-    matches!(query, HOME | LIKES)
-}
 
 pub fn client(country: &str) -> Result<yt::InnerTube, &'static str> {
     let country = country.trim();
@@ -75,7 +70,7 @@ impl<E: std::fmt::Display> From<yt::Error<E>> for Failure {
             yt::Error::Transport(e) => Failure::Upstream(e.to_string()),
             yt::Error::Status(status) => Failure::Upstream(format!("YouTube answered {status}")),
             yt::Error::Parse(reason) => Failure::Upstream(format!("unexpected answer: {reason}")),
-            // The music transport always runs as a visitor.
+            // Account errors; this server never signs in.
             yt::Error::SignedOut | yt::Error::Refused | yt::Error::Unchanged(_) => Failure::Upstream("YouTube refused a signed-out request".into()),
         }
     }
@@ -204,7 +199,6 @@ struct Firsts {
 pub struct YouTube<H> {
     pub(crate) http: H,
     tube: yt::InnerTube,
-    account: Option<Arc<crate::account::Account>>,
     searches: Kept<String, yt::SearchResults>,
     suggestions: Kept<String, yt::Suggestions, 64>,
     previews: Kept<String, Option<yt::SearchResults>, 64>,
@@ -223,12 +217,12 @@ where
 {
     #[cfg(test)]
     pub fn new(http: H) -> Arc<Self> {
-        Self::with_client(http, yt::InnerTube::default(), None)
+        Self::with_client(http, yt::InnerTube::default())
     }
 
-    pub fn with_client(http: H, tube: yt::InnerTube, account: Option<Arc<crate::account::Account>>) -> Arc<Self> {
+    pub fn with_client(http: H, tube: yt::InnerTube) -> Arc<Self> {
         let (searches, firsts) = (Kept::new(), Firsts::default());
-        Arc::new(YouTube { http, tube, account, searches, suggestions: Kept::new(), previews: Kept::new(), firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), owners: Kept::new() })
+        Arc::new(YouTube { http, tube, searches, suggestions: Kept::new(), previews: Kept::new(), firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), owners: Kept::new() })
     }
 
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
@@ -244,7 +238,7 @@ where
     /// Stock octo-fiesta asks each category separately. Share one suggestion request.
     pub fn preview(self: &Arc<Self>, query: &str) -> yt::SearchResults {
         let q = key(query);
-        if special(&q) {
+        if q == HOME {
             return yt::SearchResults::default();
         }
         self.previews.get_or(&q, || {
@@ -264,7 +258,7 @@ where
     /// most of its work.
     pub fn guess(self: &Arc<Self>, typed: &str) {
         let q = key(typed);
-        if special(&q) || self.searches.ready_with(&q, |_| ()).is_some() {
+        if q == HOME || self.searches.ready_with(&q, |_| ()).is_some() {
             return;
         }
         let Ok(suggested) = self.suggestions(&q) else { return };
@@ -273,64 +267,12 @@ where
         }
     }
 
-    fn discovery(&self, query: &str) -> Result<yt::SearchResults, Failure> {
-        let regional = || self.searches.get_or(&HOME.to_string(), || Ok(home_results(run(self.tube.home(&self.http))?)));
-        let Some((account, session)) = self.account.as_ref().and_then(|a| a.session().map(|s| (a, s))) else {
-            return if query == HOME { regional() } else { Ok(yt::SearchResults::default()) };
-        };
-        let result = if query == LIKES {
-            session.results.get_or(&LIKES, || {
-                let ids = session.music(account)?;
-                let videos = ids.iter().map(String::as_str).collect::<Vec<_>>();
-                let songs = run(self.tube.songs(&self.http, &videos))?;
-                Ok(yt::SearchResults { songs, ..Default::default() })
-            })
-        } else {
-            session.results.get_or(&HOME, || {
-                let mut feed = regional()?;
-                if let Ok(ids) = session.music(account) {
-                    self.personalize(&mut feed, &ids);
-                }
-                Ok(feed)
-            })
-        };
-        // Account management can finish while the provider is answering.
-        if !account.session().is_some_and(|s| Arc::ptr_eq(&s, &session)) {
-            return Ok(yt::SearchResults::default());
-        }
-        result
-    }
-
-    /// Interleave two radios based on liked music. Only metadata is requested.
-    fn personalize(&self, feed: &mut yt::SearchResults, ids: &[String]) {
-        let mut radios = std::thread::scope(|scope| {
-            let jobs: Vec<_> = ids.iter().take(2).map(|id| scope.spawn(move || run(self.tube.radio(&self.http, id)).ok())).collect();
-            jobs.into_iter().filter_map(|job| job.join().ok()?).map(Vec::into_iter).collect::<Vec<_>>()
-        });
-        let mut seen: HashSet<_> = ids.iter().cloned().collect();
-        let mut songs = Vec::new();
-        while songs.len() < 8 {
-            let before = songs.len();
-            for radio in &mut radios {
-                if let Some(song) = radio.find(|s| !s.live && s.duration > 0 && seen.insert(s.video_id.clone())) {
-                    songs.push(song);
-                    if songs.len() == 8 { break; }
-                }
-            }
-            if songs.len() == before { break; }
-        }
-        if !songs.is_empty() {
-            songs.extend(feed.songs.drain(..).filter(|s| seen.insert(s.video_id.clone())));
-            feed.songs = songs;
-        }
-    }
-
     fn searched_for(self: &Arc<Self>, query: &str, ahead: bool) -> Result<yt::SearchResults, Failure> {
         let query = key(query);
-        if special(&query) {
-            return self.discovery(&query);
-        }
         let result = self.searches.get_or(&query, || {
+            if query == HOME {
+                return Ok(home_results(run(self.tube.home(&self.http))?));
+            }
             Ok(run(self.tube.search_listing(&self.http, &query, |first| self.first_found(&query, first, ahead)))?)
         });
         // Publish the completed search before waking callers waiting for song lengths.
@@ -343,7 +285,7 @@ where
     /// without their lengths and some artists without their pictures.
     pub fn search_first(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
         let query = &key(query);
-        if special(query) {
+        if query == HOME {
             return self.search(query);
         }
         if let Some(found) = self.searches.ready(query) {
@@ -372,7 +314,7 @@ where
     /// part without the songs that lack them. A song sent without either is kept that way by whoever
     /// asked: shown as 0:00 and without a cover.
     pub fn search_songs(&self, query: &str, mut first: yt::SearchResults, wait: Duration) -> yt::SearchResults {
-        if first.songs.iter().all(complete) || special(&key(query)) {
+        if first.songs.iter().all(complete) {
             return first;
         }
         let until = Instant::now() + wait;
@@ -949,7 +891,7 @@ pub mod tests {
     fn the_server_country_reaches_search_suggestions_and_both_home_pages() {
         for (setting, expected) in [("", None), ("AUTO", None), (" jp ", Some("JP"))] {
             let fake = Fake::routed(vec![(200, fixture("home")), (200, fixture("home_more"))]);
-            let yt = YouTube::with_client(fake, client(setting).unwrap(), None);
+            let yt = YouTube::with_client(fake, client(setting).unwrap());
             yt.preview("pink flo");
             yt.searched_for("daft punk", false).unwrap();
             let home = yt.search(HOME).unwrap();

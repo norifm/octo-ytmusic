@@ -9,7 +9,6 @@ description = "YouTube Music behind the API of a SquidWTF Tidal instance, for oc
 # The crate nori's YouTube Music plugin uses.
 innertube-music = { git = "https://github.com/filipton/innertube-music", rev = "5868937af2c7b87d4784f58a68c5923cb4efc56c" }
 base64 = "0.23"
-ring = "0.17"
 # A video's 16:9 still cropped to a square cover.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 form_urlencoded = "1"

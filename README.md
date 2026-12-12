@@ -3,12 +3,12 @@
 YouTube Music as a provider for [octo-fiesta](https://github.com/V1ck3s/octo-fiesta), with no
 changes to octo-fiesta. It needs no account and no fork.
 
-The server speaks the API of a SquidWTF Tidal instance (a hifi-api server). octo-fiesta's SquidWTF
-provider can be pointed at any such instance by URL, so a stock octo-fiesta image asks this server
-and gets YouTube Music back. It can search songs, albums, artists and playlists, open album, artist
-and playlist pages, and download songs into the library like any provider's. Music comes from
-[innertube-music](https://github.com/filipton/innertube-music), the crate nori's YouTube Music plugin
-uses. On a private bridge, [sign in with Google](#sign-in-with-google) to get picks based on your likes.
+Point octo-fiesta's SquidWTF provider at this server as a Tidal instance. You can search for
+songs, albums, artists and playlists and download songs to your library.
+
+The server uses [innertube-music](https://github.com/filipton/innertube-music), the same crate as
+nori's YouTube Music plugin. It browses YouTube Music as a visitor. Everyone on the server gets the
+same regional picks.
 
 ## Plug it in
 
@@ -77,9 +77,6 @@ cargo run --release
 | `PORT` | `8090` | Port to listen on |
 | `IDS_FILE` | `ids.tsv` (`/data/ids.tsv` in the image) | Where the numeric ids it gives out are kept |
 | `YTMUSIC_COUNTRY` | `auto` | Country for Home, searches and suggestions. Use a two-letter code such as `JP` or `PL`. |
-| `YTMUSIC_OAUTH_CLIENT_FILE` | unset | Path to Google's Web application client JSON. Enables the login page when set. |
-| `YTMUSIC_ACCOUNT_DIR` | `.octo-ytmusic` | Private directory for the saved login, separate from the shared covers folder |
-| `YTMUSIC_LOGIN_BIND` | `127.0.0.1` | Address for the login page on port 8091. The Compose file publishes it on the host's loopback interface. |
 | `DEEZER_LOOKUP` | `true` | `false` to look nothing up on Deezer (see "Song details") |
 | `COUNT_WAIT_MS` | `0` | How long a search waits for album and playlist track counts. Missing counts appear as zero until the pages arrive. Song lengths have a separate three-second limit. |
 | `COVERS_PORT` | unset (`443` in the image) | Port to answer `resources.tidal.com` on over TLS; unset, not at all |
@@ -98,45 +95,6 @@ By default, YouTube chooses the country. For example, to get picks from Japan, s
 
 The setting applies to everyone using this bridge. It also goes with searches and suggestions.
 YouTube can still include local picks. It leaves audio quality and playback requests unchanged.
-
-## Sign in with Google
-
-Use this on a **private bridge**. Octo-Fiesta sends searches without a user identity, so everyone
-using the same bridge can see the same likes and picks. Use separate instances and account volumes
-for separate accounts. Keep the login port private and use a trusted container network.
-
-1. In [Google Cloud](https://console.cloud.google.com/apis/library/youtube.googleapis.com), enable
-   **YouTube Data API v3**. Configure Google Auth Platform with the read-only YouTube scope
-   (`youtube.readonly`). If the app is in testing, add yourself as a test user.
-2. [Create an OAuth client](https://console.cloud.google.com/auth/clients) of type **Web application**.
-   Add exactly `http://127.0.0.1:8091/callback` under **Authorized redirect URIs**. Download the JSON
-   as `google-client.json` beside your Compose file. Keep this file private.
-3. Save [compose.login.yaml](compose.login.yaml) in the same folder. Use both files when starting
-   or updating the service. Replace `docker-compose.yml` below with your base file's name.
-
-   ```sh
-   docker compose -f docker-compose.yml -f compose.login.yaml up -d --pull always octo-ytmusic
-   ```
-
-4. Open [the account page](http://127.0.0.1:8091/) on the Docker host. For a remote server, run
-   `ssh -L 8091:127.0.0.1:8091 user@server` on your computer, keep it open and visit the same address.
-   Choose **Sign in with Google** and approve read-only access. You can close the page when it says
-   **Google account connected**.
-
-Without Docker, set `YTMUSIC_OAUTH_CLIENT_FILE` to the downloaded file's path and start the bridge.
-The same account page opens on port 8091.
-
-Search for **`ytmusic:likes`** to see playable music among your 50 most recent YouTube likes.
-**`ytmusic:home`** adds up to eight related songs from YouTube Music radio to your country's
-recommendations. It uses up to two liked songs as starting points. Google's public API does
-[not expose the personalized Home feed](https://developers.google.com/youtube/v3/docs/activities/list).
-If there are no music likes, the regional recommendations still work. Playback stays signed out.
-
-The account page also lets you **Disconnect Google account**. This clears the bridge's saved login
-and personal results and asks Google to revoke access. Other clients and Octo-Fiesta can keep
-previous results until their caches expire. Already downloaded files stay in the library.
-The bridge stores a refresh token in the private account volume. Keep that volume out of the
-shared `/data` folder. If Google expires access, disconnect and sign in again.
 
 ## What octo-fiesta gets
 
@@ -251,5 +209,4 @@ with their cover, ISRC and lyrics.
 cargo test
 ```
 
-The tests use recorded YouTube answers, written Deezer answers and a local stand-in for Google's
-authorization and likes endpoints. They need no account or internet access.
+The tests run offline with recorded YouTube responses and mock Deezer responses.
