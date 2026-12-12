@@ -20,6 +20,8 @@ services:
   octo-ytmusic:
     image: ghcr.io/norifm/octo-ytmusic:latest   # amd64 and arm64
     restart: unless-stopped
+    environment:
+      YTMUSIC_COUNTRY: "${YTMUSIC_COUNTRY:-auto}"
     volumes:
       - ./octo-ytmusic-data:/data   # ids.tsv and the covers' certificate authority
     networks:
@@ -75,11 +77,25 @@ cargo run --release
 | `BIND_ADDRESS` | `0.0.0.0` | Address to listen on |
 | `PORT` | `8090` | Port to listen on |
 | `IDS_FILE` | `ids.tsv` (`/data/ids.tsv` in the image) | Where the numeric ids it gives out are kept |
+| `YTMUSIC_COUNTRY` | `auto` | Country for Home, searches and suggestions. Use a two-letter code such as `JP` or `PL`. |
 | `DEEZER_LOOKUP` | `true` | `false` to look nothing up on Deezer (see "Song details") |
 | `COUNT_WAIT_MS` | `0` | How long a search waits for album and playlist track counts. Missing counts appear as zero until the pages arrive. Song lengths have a separate three-second limit. |
 | `COVERS_PORT` | unset (`443` in the image) | Port to answer `resources.tidal.com` on over TLS; unset, not at all |
 | `SYSTEM_CA_FILE` | `/etc/ssl/certs/ca-certificates.crt` | The system's authorities, copied into `ca-bundle.crt` |
 | `FAIL_VIDEOS` | empty | YouTube video ids, comma-separated, whose download it refuses (502), to test a provider failure |
+
+## Get recommendations for a country
+
+Search for `ytmusic:home` in your music app. The bridge returns YouTube Music's Home recommendations
+as songs, albums, artists and playlists. Each item appears once per category, in the order YouTube
+suggested it. The bridge shares one feed across the four searches for ten minutes.
+
+By default, YouTube chooses the country. For example, to get picks from Japan, set
+`YTMUSIC_COUNTRY=JP` in the Compose project's `.env` with the configuration above, then run
+`docker compose up -d octo-ytmusic`. Set it back to `auto` and repeat the command to reset it.
+
+The setting applies to everyone using this bridge. It also goes with searches and suggestions.
+YouTube can still include local picks. It leaves audio quality and playback requests unchanged.
 
 ## What octo-fiesta gets
 

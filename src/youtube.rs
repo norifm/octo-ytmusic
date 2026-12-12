@@ -1,7 +1,7 @@
 //! YouTube Music through innertube-music, signed out, with its answers kept a while: octo-fiesta asks
 //! the same search three times (songs, albums, artists) and the same album or artist several times.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
 use std::io::{self, Read};
@@ -10,6 +10,37 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use innertube_music as yt;
+
+/// Stock octo-fiesta forwards search text but has no route for a provider's Home.
+const HOME: &str = "ytmusic:home";
+
+pub fn client(country: &str) -> Result<yt::InnerTube, &'static str> {
+    let country = country.trim();
+    if country.is_empty() || country.eq_ignore_ascii_case("auto") {
+        Ok(yt::InnerTube::default())
+    } else if country.len() == 2 && country.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Ok(yt::InnerTube::with_country(&country.to_ascii_uppercase()))
+    } else {
+        Err("YTMUSIC_COUNTRY must be a two-letter country code such as JP, auto, or empty")
+    }
+}
+
+/// Keep each item's first appearance across the shelves, in YouTube's order within each category.
+fn home_results(shelves: Vec<yt::Shelf>) -> yt::SearchResults {
+    use crate::ids::Kind;
+    let mut found = yt::SearchResults::default();
+    let mut seen = HashSet::new();
+    for item in shelves.into_iter().flat_map(|s| s.items) {
+        match item {
+            yt::Item::Song(s) if seen.insert((Kind::Song, s.video_id.clone())) => found.songs.push(s),
+            yt::Item::Album(a) if seen.insert((Kind::Album, a.id.clone())) => found.albums.push(a),
+            yt::Item::Artist(a) if seen.insert((Kind::Artist, a.id.clone())) => found.artists.push(a),
+            yt::Item::Playlist(p) if seen.insert((Kind::Playlist, p.id.clone())) => found.playlists.push(p),
+            _ => {}
+        }
+    }
+    found
+}
 
 /// How long an answer is reused.
 const KEEP: Duration = Duration::from_secs(600);
@@ -184,9 +215,14 @@ impl<H: yt::Http + Send + Sync + 'static> YouTube<H>
 where
     H::Error: std::fmt::Display,
 {
+    #[cfg(test)]
     pub fn new(http: H) -> Arc<Self> {
+        Self::with_client(http, yt::InnerTube::default())
+    }
+
+    pub fn with_client(http: H, tube: yt::InnerTube) -> Arc<Self> {
         let (searches, firsts) = (Kept::new(), Firsts::default());
-        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, suggestions: Kept::new(), previews: Kept::new(), firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), owners: Kept::new() })
+        Arc::new(YouTube { http, tube, searches, suggestions: Kept::new(), previews: Kept::new(), firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), owners: Kept::new() })
     }
 
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
@@ -202,6 +238,9 @@ where
     /// Stock octo-fiesta asks each category separately. Share one suggestion request.
     pub fn preview(self: &Arc<Self>, query: &str) -> yt::SearchResults {
         let q = key(query);
+        if q == HOME {
+            return yt::SearchResults::default();
+        }
         self.previews.get_or(&q, || {
             let found = run(self.tube.search_preview(&self.http, self.suggestions(&q)?));
             // Share the overview with the full search while it checks artist credits.
@@ -219,7 +258,7 @@ where
     /// most of its work.
     pub fn guess(self: &Arc<Self>, typed: &str) {
         let q = key(typed);
-        if self.searches.ready_with(&q, |_| ()).is_some() {
+        if q == HOME || self.searches.ready_with(&q, |_| ()).is_some() {
             return;
         }
         let Ok(suggested) = self.suggestions(&q) else { return };
@@ -231,6 +270,9 @@ where
     fn searched_for(self: &Arc<Self>, query: &str, ahead: bool) -> Result<yt::SearchResults, Failure> {
         let query = key(query);
         let result = self.searches.get_or(&query, || {
+            if query == HOME {
+                return Ok(home_results(run(self.tube.home(&self.http))?));
+            }
             Ok(run(self.tube.search_listing(&self.http, &query, |first| self.first_found(&query, first, ahead)))?)
         });
         // Publish the completed search before waking callers waiting for song lengths.
@@ -243,6 +285,9 @@ where
     /// without their lengths and some artists without their pictures.
     pub fn search_first(self: &Arc<Self>, query: &str) -> Result<yt::SearchResults, Failure> {
         let query = &key(query);
+        if query == HOME {
+            return self.search(query);
+        }
         if let Some(found) = self.searches.ready(query) {
             return Ok(found);
         }
@@ -829,6 +874,42 @@ pub mod tests {
         let audio = Audio { url: "https://example.org/a".into(), length: 10 };
         assert!(yt.remember(1, audio.length, yt.parts(audio)).read_to_end(&mut Vec::new()).is_err());
         assert!(yt.replay(1).is_none());
+    }
+
+    #[test]
+    fn home_keeps_the_first_copy_of_each_item_in_shelf_order() {
+        let fake = Fake::routed(vec![(200, fixture("home")), (200, fixture("home_more"))]);
+        let shelves = run(yt::InnerTube::default().home(&fake)).unwrap();
+        let once = home_results(shelves.clone());
+        let mut repeated = shelves.clone();
+        repeated.extend(shelves.into_iter().rev());
+        assert_eq!(home_results(repeated), once);
+        assert_eq!(once.songs.iter().map(|s| s.video_id.as_str()).collect::<Vec<_>>(), ["hHZ4ej144rc", "5F28ye50-Kc", "o_eLrGr6Sqs"]);
+    }
+
+    #[test]
+    fn the_server_country_reaches_search_suggestions_and_both_home_pages() {
+        for (setting, expected) in [("", None), ("AUTO", None), (" jp ", Some("JP"))] {
+            let fake = Fake::routed(vec![(200, fixture("home")), (200, fixture("home_more"))]);
+            let yt = YouTube::with_client(fake, client(setting).unwrap());
+            yt.preview("pink flo");
+            yt.searched_for("daft punk", false).unwrap();
+            let home = yt.search(HOME).unwrap();
+            assert_eq!(home.songs.len(), 3);
+            let asked = yt.http.asked.lock().unwrap();
+            let mut discovery = 0;
+            for r in asked.iter() {
+                let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+                let regional = r.url.contains("/v1/search") || r.url.contains("/get_search_suggestions")
+                    || body["browseId"] == "FEmusic_home" || body.get("continuation").is_some();
+                discovery += usize::from(regional);
+                assert_eq!(body["context"]["client"]["gl"].as_str(), expected.filter(|_| regional));
+            }
+            assert_eq!(discovery, 7);
+        }
+        for bad in ["Japan", "J1", "🇯🇵", "us-en"] {
+            assert!(client(bad).is_err());
+        }
     }
 
     #[test]

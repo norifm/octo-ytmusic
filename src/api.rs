@@ -810,6 +810,24 @@ mod tests {
     }
 
     #[test]
+    fn home_is_one_feed_across_search_categories() {
+        let api = routed_api("home", vec![(200, fixture("home")), (200, fixture("home_more"))]);
+        let search = |q| ok(&api, "/search/", q)["data"].clone();
+        assert!(search("s=nori-preview%3Aytmusic%3Ahome")["items"].as_array().unwrap().is_empty());
+        api.after("/search/", "s=ytmusic%3Ahome");
+        let songs = search("s=YTMUSIC%3AHome");
+        assert_eq!(songs["items"][0]["duration"], 238);
+        assert_eq!(songs["totalNumberOfItems"], 3);
+        assert!(!search("p=ytmusic%3Ahome")["playlists"]["items"].as_array().unwrap().is_empty());
+        assert!(!search("al=ytmusic%3Ahome")["albums"]["items"].as_array().unwrap().is_empty());
+        assert_eq!(search("a=ytmusic%3Ahome")["artists"]["totalNumberOfItems"], 0);
+        let asked = api.youtube.http.asked.lock().unwrap();
+        assert_eq!(asked.iter().filter(|r| r.url.contains("get_queue")).count(), 1);
+        assert_eq!(asked.iter().filter(|r| r.body.as_deref().is_some_and(|b| b.contains("FEmusic_home"))).count(), 1);
+        assert!(asked.iter().all(|r| !r.url.contains("/v1/search") && !r.url.contains("get_search_suggestions") && !r.url.contains("/player")));
+    }
+
+    #[test]
     fn stock_searches_share_a_preview_across_categories() {
         let api = routed_api("stock-preview", Vec::new());
         let search = |kind| ok(&api, "/search/", &format!("{kind}=nori-preview%3Apink+flo"))["data"].clone();

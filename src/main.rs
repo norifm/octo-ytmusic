@@ -34,6 +34,11 @@ fn header(name: &str, value: &str) -> Header {
 }
 
 fn main() {
+    let country = setting("YTMUSIC_COUNTRY", "");
+    let tube = youtube::client(&country).unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(2)
+    });
     let address = format!("{}:{}", setting("BIND_ADDRESS", "0.0.0.0"), setting("PORT", "8090"));
     let ids_file = PathBuf::from(setting("IDS_FILE", "ids.tsv"));
     let ids = Ids::open(ids_file.clone()).expect("the ids file reads");
@@ -47,7 +52,7 @@ fn main() {
     // Where a search's requests go: YouTube Music's (four at once, then the pages it opens ahead) and
     // the player's.
     wire.keep_warm(&[("music.youtube.com", 12), ("www.youtube.com", 2), ("yt3.googleusercontent.com", 1)]);
-    let mut api = Api::new(YouTube::new(wire), deezer, covers, ids, failing);
+    let mut api = Api::new(YouTube::with_client(wire, tube), deezer, covers, ids, failing);
     if let Ok(ms) = setting("COUNT_WAIT_MS", "").parse() {
         api.count_wait = Duration::from_millis(ms);
     }
