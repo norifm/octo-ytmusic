@@ -273,31 +273,42 @@ where
         results
     }
 
+    /// Stock octo-fiesta asks each category in parallel. Give song artwork
+    /// the first connections while the remaining lengths arrive.
+    fn search_first(&self, query: &str) -> Result<yt::SearchResults, Failure> {
+        let first = self.youtube.search_first(query)?;
+        self.covers.warm_rows(first.songs.iter().filter(|s| downloadable(s)).filter_map(|s| s.thumbnail.as_deref()), 6);
+        Ok(first)
+    }
+
     fn routed(&self, route: Route, host: &str) -> Result<Answer<'_>, Failure> {
         let data = |v: serde_json::Value| Ok(Answer::Json(200, json!({ "version": "2.0", "data": v }).to_string()));
         match route {
             Route::SearchPreview(kind, q) => {
                 let found = self.youtube.preview(&q);
                 match kind {
-                    Preview::Songs => data(listing(found.songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect())),
-                    Preview::Albums => data(json!({ "albums": listing(found.albums.iter().map(|a| self.album_ref(a, 0)).collect()) })),
-                    Preview::Artists => data(json!({ "artists": listing(found.artists.iter().map(|a| self.search_artist(a)).collect()) })),
+                    Preview::Songs => {
+                        self.covers.warm_rows(found.songs.iter().filter_map(|s| s.thumbnail.as_deref()), 3);
+                        data(listing(found.songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect()))
+                    }
+                    Preview::Albums => {
+                        self.covers.warm_rows(found.albums.iter().filter_map(|a| a.thumbnail.as_deref()), 1);
+                        data(json!({ "albums": listing(found.albums.iter().map(|a| self.album_ref(a, 0)).collect()) }))
+                    }
+                    Preview::Artists => data(self.search_artists(&found.artists)),
                     Preview::Playlists => data(json!({ "playlists": listing(Vec::<PlaylistRef>::new()) })),
                 }
             }
             Route::SearchSongs(q) => {
-                let first = self.youtube.search_first(&q)?;
-                // Start the first covers while YouTube fills in song lengths.
-                for base in first.songs.iter().filter(|s| downloadable(s)).filter_map(|s| s.thumbnail.as_deref()).take(3) {
-                    self.covers.warm(covers::url(base, covers::LARGE));
-                }
+                let first = self.search_first(&q)?;
                 let songs: Vec<Track> = self.youtube.search_songs(&q, first, SONGS_WAIT).songs.iter().filter(|s| downloadable(s)).map(|s| self.track(s, None)).collect();
                 data(json!(listing(songs)))
             }
             Route::SearchAlbums(q) => {
                 // Search cards don't count an album's songs; its page does, opened ahead (and kept for
                 // when it is opened).
-                let found = self.youtube.search_first(&q)?.albums;
+                let found = self.search_first(&q)?.albums;
+                self.covers.warm_rows(found.iter().filter_map(|a| a.thumbnail.as_deref()), 2);
                 let ids: Vec<String> = found.iter().take(COUNTED).map(|a| a.id.clone()).collect();
                 let counts = self.when_ready(&ids, &self.youtube.albums,
                     |p| p.songs.iter().filter(|s| downloadable(s)).count(), |me, id| { me.album(id).ok(); });
@@ -307,13 +318,13 @@ where
             Route::SearchArtists(q) => {
                 // An artist whose picture the search has not come with yet is given one looked up when
                 // it is shown.
-                let found = self.youtube.search_first(&q)?.artists;
-                let artists: Vec<ArtistRef> = found.iter().map(|a| self.search_artist(a)).collect();
-                data(json!({ "artists": listing(artists) }))
+                let found = self.search_first(&q)?.artists;
+                data(self.search_artists(&found))
             }
             Route::SearchPlaylists(q) => {
                 // Search cards don't count a playlist's songs; each one's header does, opened ahead.
-                let found = self.youtube.search_first(&q)?.playlists;
+                let found = self.search_first(&q)?.playlists;
+                self.covers.warm_rows(found.iter().filter_map(|a| a.thumbnail.as_deref()), 1);
                 let ids: Vec<String> = found.iter().take(COUNTED).map(|p| p.id.clone()).collect();
                 let headers = self.when_ready(&ids, &self.youtube.playlist_headers, Clone::clone, |me, id| {
                     me.playlist_header(id).ok();
@@ -339,6 +350,7 @@ where
                 let body = self.playlists.get_or(&n, || {
                     let page = self.youtube.playlist(&self.youtube_id(Kind::Playlist, n)?)?;
                     let songs: Vec<_> = page.songs.iter().filter(|s| downloadable(s)).collect();
+                    self.covers.warm_rows(songs.iter().filter_map(|s| s.thumbnail.as_deref()), 6);
                     let playlist = self.playlist_ref(&page.playlist, Some(&songs));
                     let items = songs.into_iter().map(|s| Item { r#type: "track", item: self.track(s, None) }).collect();
                     serde_json::to_string(&Page { version: "2.0", playlist, items }).map(Arc::new).map_err(|e| Failure::Upstream(e.to_string()))
@@ -367,6 +379,9 @@ where
                 let video = self.youtube_id(Kind::Song, n)?;
                 if self.failing.contains(&video) {
                     return Err(Failure::Upstream(format!("{video} fails on purpose (FAIL_VIDEOS)")));
+                }
+                if let Some(base) = self.thumbnails.lock().unwrap().get(&n) {
+                    self.covers.warm(covers::url(base, covers::LARGE));
                 }
                 data(json!({
                     "trackId": n,
@@ -403,6 +418,9 @@ where
                     None => (self.youtube.album(&id)?, None),
                 };
                 let songs: Vec<&yt::Song> = page.songs.iter().filter(|s| downloadable(s)).collect();
+                if let Some(base) = &page.album.thumbnail {
+                    self.covers.warm(covers::url(base, covers::DISPLAY));
+                }
                 let mut album = self.album_ref(&page.album, songs.len());
                 if let Some(f) = &facts {
                     album.upc = f.upc.clone();
@@ -431,6 +449,7 @@ where
                         deezer.list_album(album);
                     }
                 }
+                self.covers.warm_rows(page.albums.iter().filter_map(|a| a.thumbnail.as_deref()), 6);
                 let mut albums: Vec<AlbumRef> = page.albums.iter().map(|a| self.album_ref(a, 0)).collect();
                 albums.extend(self.video_releases(&page, channel.as_ref()));
                 Ok(Answer::Json(200, json!({ "version": "2.0", "albums": listing(albums) }).to_string()))
@@ -473,27 +492,27 @@ where
         self.covers.get_or_fetch(&url, || self.youtube.image(&url))
     }
 
-    /// Thumbnail `base` as a cover id, its cover fetched ahead at the sizes octo-fiesta asks for.
-    fn cover_id(&self, base: &str, pxs: &[u32]) -> String {
-        for px in pxs {
-            self.covers.warm(covers::url(base, *px));
-        }
-        hex(base)
-    }
-
     fn youtube_id(&self, kind: Kind, number: i64) -> Result<String, Failure> {
         self.ids.youtube(kind, number).ok_or_else(|| Failure::NotFound(format!("no {kind:?} {number}")))
     }
 
+    fn search_artists(&self, found: &[yt::Artist]) -> serde_json::Value {
+        if let Some(base) = found.first().and_then(|a| a.thumbnail.as_deref()) {
+            self.covers.warm(covers::url(base, ARTIST_PX));
+        }
+        let artists: Vec<_> = found.iter().map(|a| self.search_artist(a)).collect();
+        json!({ "artists": listing(artists) })
+    }
+
     fn search_artist(&self, a: &yt::Artist) -> ArtistRef {
         ArtistRef {
-            picture: Some(a.thumbnail.as_deref().map_or_else(|| hex(&format!("{ARTIST_PICTURE}{}", a.id)), |t| self.cover_id(t, &[ARTIST_PX]))),
+            picture: Some(a.thumbnail.as_deref().map_or_else(|| hex(&format!("{ARTIST_PICTURE}{}", a.id)), hex)),
             ..self.artist_ref(&a.id, &a.name, None)
         }
     }
 
     fn artist_ref(&self, id: &str, name: &str, thumbnail: Option<&str>) -> ArtistRef {
-        ArtistRef { id: self.ids.number(Kind::Artist, id), name: name.to_string(), picture: thumbnail.map(|t| self.cover_id(t, &[ARTIST_PX])) }
+        ArtistRef { id: self.ids.number(Kind::Artist, id), name: name.to_string(), picture: thumbnail.map(hex) }
     }
 
     fn artists(&self, links: &[yt::ArtistLink]) -> Vec<ArtistRef> {
@@ -502,7 +521,7 @@ where
 
     /// Playlist `p`, counted from `songs` once they are known, else from its header.
     fn playlist_ref(&self, p: &yt::Playlist, songs: Option<&[&yt::Song]>) -> PlaylistRef {
-        let image = p.thumbnail.as_deref().map(|t| self.cover_id(t, &covers::COVER_PXS));
+        let image = p.thumbnail.as_deref().map(hex);
         PlaylistRef {
             uuid: self.ids.number(Kind::Playlist, &p.id).to_string(),
             title: p.title.clone(),
@@ -520,7 +539,7 @@ where
         AlbumRef {
             id: self.ids.number(Kind::Album, &format!("{VIDEO}{}", s.video_id)),
             title: s.title.clone(),
-            cover: s.thumbnail.as_deref().map(|t| self.cover_id(t, &covers::COVER_PXS)),
+            cover: s.thumbnail.as_deref().map(hex),
             number_of_tracks: 1,
             release_date: (s.year > 0).then(|| s.year.to_string()),
             kind: Some(VIDEO_RELEASE.to_string()),
@@ -547,7 +566,7 @@ where
         AlbumRef {
             id: self.ids.number(Kind::Album, &a.id),
             title: a.title.clone(),
-            cover: a.thumbnail.as_deref().map(|t| self.cover_id(t, &covers::COVER_PXS)),
+            cover: a.thumbnail.as_deref().map(hex),
             number_of_tracks: tracks,
             release_date: (a.year > 0).then(|| a.year.to_string()),
             kind: a.release_type.as_ref().map(|t| t.to_uppercase()),
@@ -565,7 +584,7 @@ where
             Some(AlbumRef {
                 id: self.ids.number(Kind::Album, &link.id),
                 title: link.name.clone(),
-                cover: s.thumbnail.as_deref().map(|t| self.cover_id(t, &covers::COVER_PXS)),
+                cover: s.thumbnail.as_deref().map(hex),
                 number_of_tracks: 0,
                 release_date: (s.year > 0).then(|| s.year.to_string()),
                 kind: None,
@@ -686,6 +705,26 @@ mod tests {
         let (status, v) = json(api.answer(path, query, "fixture:8090"));
         assert_eq!(status, 200, "{path}?{query}: {v}");
         v
+    }
+
+    #[test]
+    fn search_prioritizes_distinct_song_covers_even_when_albums_arrive_first() {
+        let mut api = routed_api("display-covers", Vec::new());
+        let (send, received) = std::sync::mpsc::channel();
+        api.covers = Covers::ahead(1, Arc::new(move |url| {
+            let _ = send.send(url.to_string());
+            Some(vec![1])
+        }));
+        // Stock octo-fiesta can ask for albums before songs.
+        ok(&api, "/search/", "al=daft%20punk");
+        let found = ok(&api, "/search/", "s=daft%20punk");
+        let mut seen = HashSet::new();
+        let wanted = found["data"]["items"].as_array().unwrap().iter().filter_map(|s| unhex(s["album"]["cover"].as_str()?))
+            .filter(|t| seen.insert(t.clone())).take(6).collect::<Vec<_>>();
+        assert!(wanted.len() > 1);
+        for base in &wanted {
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), covers::url(base, 640));
+        }
     }
 
     #[test]

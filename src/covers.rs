@@ -7,9 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use innertube_music as yt;
 
-/// The sizes octo-fiesta fetches an album or song cover at: 640 (`640x640.jpg`, a cover while
-/// browsing) and 1280 (its "large" one, for a download's file and, in some forks, for browsing too).
-pub const COVER_PXS: [u32; 2] = [640, LARGE];
+/// Stock octo-fiesta browses at 640 pixels and embeds 1280 pixels in downloads.
+pub const DISPLAY: u32 = 640;
 pub const LARGE: u32 = 1280;
 
 /// JPEG quality asked of Google's image servers: 80 is about 40% lighter than its 90, alike to the eye.
@@ -77,7 +76,7 @@ impl Covers {
     /// Covers fetched ahead by `workers` threads with `fetch`.
     pub fn ahead(workers: usize, fetch: Arc<Fetch>) -> Self {
         let kept: Arc<Mutex<Kept>> = Arc::default();
-        let (send, receive) = sync_channel::<String>(64);
+        let (send, receive) = sync_channel::<String>(8);
         let receive = Arc::new(Mutex::new(receive));
         for _ in 0..workers {
             let (kept, receive, fetch) = (Arc::clone(&kept), Arc::clone(&receive), Arc::clone(&fetch));
@@ -98,6 +97,14 @@ impl Covers {
     #[cfg(test)]
     pub fn keep(&self, url: &str, image: Vec<u8>) -> Arc<Vec<u8>> {
         self.kept.lock().unwrap().keep(url, image)
+    }
+
+    /// Repeated tracks from one album occupy one place in the first screen.
+    pub fn warm_rows<'a>(&self, thumbnails: impl Iterator<Item = &'a str>, limit: usize) {
+        let mut seen = std::collections::HashSet::new();
+        for base in thumbnails.filter(|t| seen.insert(*t)).take(limit) {
+            self.warm(url(base, DISPLAY));
+        }
     }
 
     /// Fetches `url` ahead unless it is kept or already being fetched.
@@ -163,14 +170,23 @@ mod tests {
 
     #[test]
     fn a_large_playlist_cannot_queue_all_its_covers() {
-        let (send, receive) = sync_channel(64);
-        let covers = Covers { kept: Arc::default(), ahead: Some(send) };
+        let (started, waiting) = sync_channel(1);
+        let (resume, gate) = sync_channel::<()>(0);
+        let gate = Mutex::new(gate);
+        let covers = Covers::ahead(1, Arc::new(move |_| {
+            let _ = started.try_send(());
+            let _ = gate.lock().unwrap().recv();
+            None
+        }));
+        covers.warm("first".into());
+        waiting.recv().unwrap();
         for n in 0..4000 {
             covers.warm(n.to_string());
         }
-        assert_eq!(receive.try_iter().count(), 64);
-        covers.warm("3999".into());
-        assert_eq!(receive.try_recv().unwrap(), "3999");
+        let count = covers.kept.lock().unwrap().asked.len();
+        assert_eq!(covers.get_or_fetch("3999", || Some(vec![1])).unwrap().as_slice(), &[1]);
+        drop(resume);
+        assert_eq!(count, 9, "one active fetch and eight waiting");
     }
 
     #[test]

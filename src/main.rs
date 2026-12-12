@@ -41,6 +41,7 @@ fn main() {
     // Off with DEEZER_LOOKUP=false: no ISRCs, BPMs or release days then.
     let deezer = (setting("DEEZER_LOOKUP", "true") != "false").then(|| Deezer::new(Wire::quick(Duration::from_secs(3))));
     let images = Wire::quick(Duration::from_secs(15));
+    images.keep_warm(&[("yt3.googleusercontent.com", 6)]);
     let covers = Covers::ahead(6, Arc::new(move |url: &str| youtube::image(&images, url)));
     let wire = Wire::new();
     // Where a search's requests go: YouTube Music's (four at once, then the pages it opens ahead) and

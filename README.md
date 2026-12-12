@@ -158,8 +158,9 @@ server made on its first start and keeps in `/data`. The service is healthy once
 so octo-fiesta waits for it. Only octo-fiesta's own requests see the alias; nothing else on the
 machine is touched. octo-fiesta also proxies covers to its clients, so clients get them too.
 
-The server fetches covers in the background at 640 and 1280 pixels. It keeps the latest 64 MB in memory.
-The queue holds up to 64 requests so a long playlist leaves room for other work.
+The server starts with the first six distinct song covers at 640 pixels while search finishes.
+It requests the 1280 pixel cover when the player asks for a track. It keeps the latest 64 MB in memory.
+Six workers fetch covers with room for eight more requests in the queue.
 You can still fetch any cover directly. The server asks Google for JPEG quality 80, about 40% lighter than quality 90.
 
 The server reads through the MP4 movie header (up to 64 KiB), embeds the large cover
