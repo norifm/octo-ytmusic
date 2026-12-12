@@ -161,9 +161,6 @@ pub struct Api<H> {
     thumbnails: Mutex<HashMap<i64, String>>,
 }
 
-/// How much of a file is asked first, for its `moov`: YouTube's is under a kilobyte.
-const HEAD: u64 = 64 * 1024;
-
 /// What names an artist's picture by the artist, looked up once it is fetched.
 const ARTIST_PICTURE: &str = "artist:";
 
@@ -399,7 +396,7 @@ where
                 data(v)
             }
             Route::Artist(n) => {
-                let a = self.youtube.artist_header(&self.youtube_id(Kind::Artist, n)?)?;
+                let a = self.youtube.artist_summary(&self.youtube_id(Kind::Artist, n)?)?;
                 let cover = a.thumbnail.as_deref().map(|t| json!({ "id": n, "name": a.name, "750": yt::thumbnail_url(t, 750) }));
                 Ok(Answer::Json(200, json!({ "version": "2.0", "artist": self.artist_ref(&a.id, &a.name, a.thumbnail.as_deref()), "cover": cover }).to_string()))
             }
@@ -422,8 +419,7 @@ where
                     let audio = self.youtube.audio(&video)?;
                     let length = audio.length;
                     let mut rest = self.youtube.parts(audio);
-                    let mut first = vec![0; HEAD.min(length) as usize];
-                    rest.read_exact(&mut first).map_err(|e| Failure::Upstream(e.to_string()))?;
+                    let first = crate::mp4::movie_header(&mut rest, length).map_err(|e| Failure::Upstream(e.to_string()))?;
                     let cover = picture.and_then(|job| job.join().ok().flatten());
                     Ok::<_, Failure>((length, rest, first, cover))
                 })?;
@@ -883,6 +879,20 @@ mod tests {
     }
 
     #[test]
+    fn opening_an_artist_uses_one_overview_and_no_top_song_lookup() {
+        let api = api("artist-pair", vec![(200, fixture("artist"))]);
+        let id = "UCRr1xG_2WIDs18a6cIiCxeA";
+        let n = api.ids.number(Kind::Artist, id);
+        let artist = ok(&api, "/artist/", &format!("id={n}"));
+        let albums = ok(&api, "/artist/", &format!("f={n}&skip_tracks=true"));
+        assert_eq!(artist["artist"]["name"], "Daft Punk");
+        assert!(!albums["albums"]["items"].as_array().unwrap().is_empty());
+        let asked = api.youtube.http.asked.lock().unwrap();
+        assert_eq!(asked.iter().filter(|r| r.body.as_ref().is_some_and(|b| b.contains(&format!("\"{id}\"")))).count(), 1);
+        assert!(asked.iter().all(|r| !r.url.contains("/music/get_queue")));
+    }
+
+    #[test]
     fn an_artist_and_its_albums() {
         let api = api("artist", vec![(200, fixture("artist"))]);
         let (page, _) = api.youtube.artist("UC_kRDKYrUlrbtrSiyu5Tflg").unwrap();
@@ -897,15 +907,31 @@ mod tests {
     }
 
     #[test]
+    fn playback_can_start_as_soon_as_the_movie_header_arrives() {
+        let header = b"\0\0\0\x08ftyp\0\0\0\x10moov\0\0\0\x08mvex";
+        let api = api("short-head", vec![(200, fixture("player")), (206, header.to_vec())]);
+        let n = api.ids.number(Kind::Song, "x");
+        let base = "https://lh3.googleusercontent.com/cover";
+        api.thumbnails.lock().unwrap().insert(n, base.into());
+        api.covers.keep(&covers::url(base, covers::LARGE), vec![0xff, 0xd8, 0xff]);
+        let Answer::Audio { mut body, .. } = api.answer(&format!("/audio/{n}"), "", "fixture:8090") else { panic!("waiting for media") };
+        let mut start = [0; 24];
+        body.read_exact(&mut start).unwrap();
+        assert_eq!(&start[12..], b"moov\0\0\0\x08mvex");
+        assert!(u32::from_be_bytes(start[8..12].try_into().unwrap()) > 16);
+    }
+
+    #[test]
     fn playback_reuses_the_large_cover_and_sends_the_first_range() {
-        let api = api("warm", vec![(200, fixture("player")), (206, vec![7; HEAD as usize])]);
+        let data = vec![7; 64 * 1024];
+        let mut first = vec![0; data.len()];
+        let api = api("warm", vec![(200, fixture("player")), (206, data)]);
         let n = api.ids.number(Kind::Song, "x");
         let base = "https://lh3.googleusercontent.com/cover";
         api.thumbnails.lock().unwrap().insert(n, base.into());
         api.covers.keep(&covers::url(base, covers::LARGE), vec![0xff, 0xd8, 0xff]);
         let Answer::Audio { mut body, .. } = api.answer(&format!("/audio/{n}"), "", "fixture:8090") else { panic!("no audio") };
         // This head has no MP4 boxes. Even when tagging fails, no byte needs a second fetch.
-        let mut first = vec![0; HEAD as usize];
         body.read_exact(&mut first).unwrap();
         assert!(first.iter().all(|&b| b == 7));
         assert_eq!(api.youtube.http.asked.lock().unwrap().len(), 2);
@@ -914,7 +940,8 @@ mod tests {
     #[test]
     fn a_stream_is_the_whole_aac_file() {
         let length = YouTube::new(Fake::new(vec![(200, fixture("player"))])).audio("x").unwrap().length;
-        let mut data = vec![7; HEAD as usize];
+        let split = 64 * 1024;
+        let mut data = vec![7; split];
         data.resize(length as usize, 8);
         let api = routed_api("audio", vec![(200, fixture("player")), (206, data)]);
         let n = api.ids.number(Kind::Song, "hHZ4ej144rc");
@@ -922,7 +949,7 @@ mod tests {
         let mut bytes = Vec::new();
         body.read_to_end(&mut bytes).unwrap();
         assert_eq!((told, bytes.len() as u64), (length, length));
-        assert_eq!(&bytes[HEAD as usize - 1..=HEAD as usize], &[7, 8]);
+        assert_eq!(&bytes[split - 1..=split], &[7, 8]);
         let Answer::Audio { length: again, mut body } = api.answer(&format!("/audio/{n}"), "", "fixture:8090") else { panic!("no replay") };
         let mut replay = Vec::new();
         body.read_to_end(&mut replay).unwrap();

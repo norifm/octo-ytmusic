@@ -6,6 +6,29 @@
 //! pairs. Fragments find their data from their own `moof` and `sidx` counts from its own end, so a
 //! longer `moov` moves nothing they point at.
 
+/// Read through the movie box so tagging can start before the first media
+/// fragment arrives. Keep the original prefix even if a box is unsupported.
+pub fn movie_header(input: &mut impl std::io::Read, length: u64) -> std::io::Result<Vec<u8>> {
+    let limit = length.min(64 * 1024) as usize;
+    let mut bytes = Vec::new();
+    for kind in [b"ftyp", b"moov"] {
+        let start = bytes.len();
+        if start + 8 > limit {
+            break;
+        }
+        let mut header = [0; 8];
+        input.read_exact(&mut header)?;
+        bytes.extend_from_slice(&header);
+        let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        if &header[4..] != kind || !(8..=limit - start).contains(&size) {
+            break;
+        }
+        bytes.resize(start + size, 0);
+        input.read_exact(&mut bytes[start + 8..])?;
+    }
+    Ok(bytes)
+}
+
 /// `head` (the file's first bytes, its `ftyp` and `moov` among them) with `cover` in its `moov`'s
 /// `udta`, retaining all media already read. None when `head` does not hold the
 /// whole `moov`, the file is not fragmented, or the cover is not a JPEG or PNG: the file is then sent

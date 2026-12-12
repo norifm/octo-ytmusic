@@ -310,15 +310,20 @@ where
     }
 
     pub fn artist_header(&self, id: &str) -> Result<yt::Artist, Failure> {
+        self.artist_headers.get_or(&id.to_string(), || Ok(run(self.tube.artist_header(&self.http, id))?))
+    }
+
+    /// Stock octo-fiesta asks for the artist and then their albums in separate requests.
+    pub fn artist_summary(&self, id: &str) -> Result<yt::Artist, Failure> {
         let key = id.to_string();
         if let Some(artist) = self.artists.ready_with(&key, |p| p.0.artist.clone()) {
             return Ok(artist);
         }
-        self.artist_headers.get_or(&key, || Ok(run(self.tube.artist_header(&self.http, id))?))
+        self.artist_headers.get_or(&key, || Ok(run(self.tube.artist_summary(&self.http, id))?))
     }
 
     pub fn artist(&self, id: &str) -> Result<(yt::ArtistPage, Option<yt::ArtistPage>), Failure> {
-        self.artists.get_or(&id.to_string(), || Ok(run(self.tube.artist_with_channel(&self.http, id))?))
+        self.artists.get_or(&id.to_string(), || Ok(run(self.tube.artist_releases(&self.http, id))?))
     }
 
     /// The artist whose own channel channel `id` is ([`yt::link`]).

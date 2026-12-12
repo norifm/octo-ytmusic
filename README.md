@@ -147,8 +147,8 @@ The server fetches covers in the background at 640 and 1280 pixels. It keeps the
 The queue holds up to 64 requests so a long playlist leaves room for other work.
 You can still fetch any cover directly. The server asks Google for JPEG quality 80, about 40% lighter than quality 90.
 
-The server embeds the large cover (1280 px) in the first 64 KiB of audio it reads.
-It sends those bytes immediately and streams the rest from the same response.
+The server reads through the MP4 movie header (up to 64 KiB), embeds the large cover
+(1280 px) and streams the rest from the same response.
 Files over 10 MiB need additional requests.
 For two minutes, you can replay the last complete file up to 10 MiB from memory.
 The server keeps no playback URL.
