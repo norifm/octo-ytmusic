@@ -170,8 +170,6 @@ const ARTIST_PICTURE: &str = "artist:";
 /// The size octo-fiesta fetches an artist's picture at (`750x750.jpg`).
 const ARTIST_PX: u32 = 750;
 
-/// How long a search's song lengths, and its albums' and playlists' song counts, are waited for by
-/// default once it has found them.
 /// How long a search's songs wait for the lengths and albums their rows lack: one more request.
 const SONGS_WAIT: Duration = Duration::from_secs(3);
 
@@ -228,21 +226,29 @@ where
         });
     }
 
-    /// Each of `ids` as `ready` has it: waited for until all are there, or [`Api::count_wait`]. One not
-    /// kept nor being asked for is asked by `open` on a thread of its own, and kept for next time.
-    fn when_ready<T>(&self, ids: &[String], ready: impl Fn(&str) -> Option<Option<T>>, open: fn(&YouTube<H>, &str)) -> Vec<Option<T>> {
-        for id in ids.iter().filter(|id| ready(id).is_none()) {
-            let (me, id) = (Arc::clone(&self.youtube), id.clone());
-            std::thread::spawn(move || open(&me, &id));
-        }
+    /// Collect counts as their pages finish. With no wait, an in-flight page
+    /// already has a worker and needs no second one waiting on its lock.
+    fn when_ready<V: Clone, T>(&self, ids: &[String], pages: &Kept<String, V>, take: impl Fn(&V) -> T, open: fn(&YouTube<H>, &str)) -> Vec<Option<T>> {
         let started = Instant::now();
-        loop {
-            let got: Vec<Option<Option<T>>> = ids.iter().map(|id| ready(id)).collect();
-            if got.iter().all(Option::is_some) || started.elapsed() >= self.count_wait {
-                return got.into_iter().map(Option::flatten).collect();
+        let (done, finished) = std::sync::mpsc::channel();
+        let mut results = Vec::with_capacity(ids.len());
+        for (index, id) in ids.iter().enumerate() {
+            let ready = pages.settled_with(id, &take);
+            if ready.is_none() && !(self.count_wait.is_zero() && pages.ready_or_running(id)) {
+                let (me, id, done) = (Arc::clone(&self.youtube), id.clone(), done.clone());
+                std::thread::spawn(move || {
+                    open(&me, &id);
+                    let _ = done.send(index);
+                });
             }
-            std::thread::sleep(Duration::from_millis(15));
+            results.push(ready.flatten());
         }
+        drop(done);
+        while let Some(left) = self.count_wait.checked_sub(started.elapsed()) {
+            let Ok(index) = finished.recv_timeout(left) else { break };
+            results[index] = pages.settled_with(&ids[index], &take).flatten();
+        }
+        results
     }
 
     /// Deezer's facts of album `page` with `count` songs, when Deezer is asked.
@@ -277,10 +283,9 @@ where
                 // when it is opened).
                 let found = self.youtube.search_first(&q)?.albums;
                 let ids: Vec<String> = found.iter().take(COUNTED).map(|a| a.id.clone()).collect();
-                let counts: Vec<usize> = self.when_ready(&ids, |id| self.youtube.album_ready(id), |me, id| {
-                    me.album(id).ok();
-                }).into_iter().map(|p| p.map_or(0, |p| p.songs.iter().filter(|s| downloadable(s)).count())).collect();
-                let albums: Vec<AlbumRef> = found.iter().enumerate().map(|(i, a)| self.album_ref(a, counts.get(i).copied().unwrap_or(0))).collect();
+                let counts = self.when_ready(&ids, &self.youtube.albums,
+                    |p| p.songs.iter().filter(|s| downloadable(s)).count(), |me, id| { me.album(id).ok(); });
+                let albums: Vec<AlbumRef> = found.iter().enumerate().map(|(i, a)| self.album_ref(a, counts.get(i).copied().flatten().unwrap_or(0))).collect();
                 data(json!({ "albums": listing(albums) }))
             }
             Route::SearchArtists(q) => {
@@ -294,7 +299,7 @@ where
                 // Search cards don't count a playlist's songs; each one's header does, opened ahead.
                 let found = self.youtube.search_first(&q)?.playlists;
                 let ids: Vec<String> = found.iter().take(COUNTED).map(|p| p.id.clone()).collect();
-                let headers = self.when_ready(&ids, |id| self.youtube.playlist_header_ready(id), |me, id| {
+                let headers = self.when_ready(&ids, &self.youtube.playlist_headers, Clone::clone, |me, id| {
                     me.playlist_header(id).ok();
                 });
                 let headed: Vec<yt::Playlist> = headers.into_iter().zip(&found).map(|(header, p)| {
@@ -399,9 +404,9 @@ where
                 Ok(Answer::Json(200, json!({ "version": "2.0", "artist": self.artist_ref(&a.id, &a.name, a.thumbnail.as_deref()), "cover": cover }).to_string()))
             }
             Route::ArtistAlbums(n) => {
-                let page = self.youtube.artist(&self.youtube_id(Kind::Artist, n)?)?;
+                let (page, channel) = self.youtube.artist(&self.youtube_id(Kind::Artist, n)?)?;
                 let mut albums: Vec<AlbumRef> = page.albums.iter().map(|a| self.album_ref(a, 0)).collect();
-                albums.extend(self.video_releases(&page));
+                albums.extend(self.video_releases(&page, channel.as_ref()));
                 Ok(Answer::Json(200, json!({ "version": "2.0", "albums": listing(albums) }).to_string()))
             }
             Route::Audio(n) => {
@@ -410,7 +415,8 @@ where
                 }
                 let video = self.youtube_id(Kind::Song, n)?;
                 let thumbnail = self.thumbnails.lock().unwrap().get(&n).cloned();
-                // A listed cover and the first audio range can travel together.
+                // On a cold start the metadata reply also supplies the visitor ID for the player.
+                let thumbnail = thumbnail.or_else(|| self.youtube.song(&video).ok()?.thumbnail);
                 let (length, rest, first, cover) = std::thread::scope(|scope| {
                     let picture = thumbnail.as_deref().map(|t| scope.spawn(move || self.image(t, covers::LARGE)));
                     let audio = self.youtube.audio(&video)?;
@@ -418,10 +424,7 @@ where
                     let mut rest = self.youtube.parts(audio);
                     let mut first = vec![0; HEAD.min(length) as usize];
                     rest.read_exact(&mut first).map_err(|e| Failure::Upstream(e.to_string()))?;
-                    let cover = match picture {
-                        Some(job) => job.join().ok().flatten(),
-                        None => self.youtube.song(&video).ok().and_then(|s| self.image(s.thumbnail.as_deref()?, covers::LARGE)),
-                    };
+                    let cover = picture.and_then(|job| job.join().ok().flatten());
                     Ok::<_, Failure>((length, rest, first, cover))
                 })?;
                 let from = first.len() as u64;
@@ -503,11 +506,10 @@ where
     }
 
     /// The videos of `page` (a channel's, or those of its artist's own channel, credited to the
-    /// artist: see [`YouTube::channel_of`]) as one-song releases.
-    fn video_releases(&self, page: &yt::ArtistPage) -> Vec<AlbumRef> {
+    /// artist) as one-song releases.
+    fn video_releases(&self, page: &yt::ArtistPage, channel: Option<&yt::ArtistPage>) -> Vec<AlbumRef> {
         // An artist's own top songs may be its music videos, already among its releases.
-        let channel = if page.albums.is_empty() { None } else { self.youtube.channel_of(page) };
-        let songs = match &channel {
+        let songs = match channel {
             Some(c) => &c.top_songs,
             None if page.albums.is_empty() => &page.top_songs,
             None => return Vec::new(),
@@ -883,7 +885,7 @@ mod tests {
     #[test]
     fn an_artist_and_its_albums() {
         let api = api("artist", vec![(200, fixture("artist"))]);
-        let page = api.youtube.artist("UC_kRDKYrUlrbtrSiyu5Tflg").unwrap();
+        let (page, _) = api.youtube.artist("UC_kRDKYrUlrbtrSiyu5Tflg").unwrap();
         let n = api.ids.number(Kind::Artist, &page.artist.id);
         let artist = ok(&api, "/artist/", &format!("id={n}"));
         assert_eq!(artist["artist"]["name"], page.artist.name.as_str());
@@ -912,11 +914,10 @@ mod tests {
     #[test]
     fn a_stream_is_the_whole_aac_file() {
         let length = YouTube::new(Fake::new(vec![(200, fixture("player"))])).audio("x").unwrap().length;
-        // An unlisted song's cover is looked for in its radio queue; an empty one leaves the file as it is.
         let mut data = vec![7; HEAD as usize];
         data.resize(length as usize, 8);
-        let api = api("audio", vec![(200, fixture("player")), (206, data), (200, b"{}".to_vec())]);
-        let n = api.ids.number(Kind::Song, "x");
+        let api = routed_api("audio", vec![(200, fixture("player")), (206, data)]);
+        let n = api.ids.number(Kind::Song, "hHZ4ej144rc");
         let Answer::Audio { length: told, mut body } = api.answer(&format!("/audio/{n}"), "", "fixture:8090") else { panic!("no audio") };
         let mut bytes = Vec::new();
         body.read_to_end(&mut bytes).unwrap();
@@ -927,15 +928,17 @@ mod tests {
         body.read_to_end(&mut replay).unwrap();
         assert_eq!((again, replay), (told, bytes));
         let asked = api.youtube.http.asked.lock().unwrap();
-        assert_eq!(asked[1].header("Range"), Some(format!("bytes=0-{}", length - 1).as_str()));
+        assert_eq!(asked.iter().find_map(|r| r.header("Range")), Some(format!("bytes=0-{}", length - 1).as_str()));
+        assert!(asked[0].url.contains("/music/get_queue"), "the metadata response supplies the visitor before playback");
+        assert!(asked[1].url.contains("/player"));
         assert_eq!(asked.len(), 3);
     }
 
     #[test]
     fn failures_answer_hifi_apis_statuses() {
-        let api = api("failures", vec![(200, fixture("unplayable"))]);
+        let api = api("failures", vec![(200, fixture("queue")), (200, fixture("unplayable"))]);
         let failing = api.ids.number(Kind::Song, "failing");
-        let unplayable = api.ids.number(Kind::Song, "gone");
+        let unplayable = api.ids.number(Kind::Song, "hHZ4ej144rc");
         let table = [
             ("/info/", "id=1".to_string(), 404),
             ("/album/", format!("id={failing}"), 404),

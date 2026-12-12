@@ -105,7 +105,7 @@ impl<K: Eq + Hash + Clone, V: Clone, const MAX: usize> Kept<K, V, MAX> {
         self.ready_with(key, V::clone)
     }
 
-    fn ready_or_running(&self, key: &K) -> bool {
+    pub(crate) fn ready_or_running(&self, key: &K) -> bool {
         self.0.lock().unwrap().get(key).is_some_and(|slot| {
             slot.try_lock().map_or(true, |v| v.as_ref().is_some_and(|(at, _)| at.elapsed() < KEEP))
         })
@@ -119,8 +119,8 @@ impl<K: Eq + Hash + Clone, V: Clone, const MAX: usize> Kept<K, V, MAX> {
 
     /// The kept answer, None for a key that failed less than [`FAILED_KEPT`] ago; nothing to wait for
     /// either way.
-    pub fn settled(&self, key: &K) -> Option<Option<V>> {
-        if let Some(v) = self.ready(key) {
+    pub fn settled_with<T>(&self, key: &K, take: impl FnOnce(&V) -> T) -> Option<Option<T>> {
+        if let Some(v) = self.ready_with(key, take) {
             return Some(Some(v));
         }
         let failed = self.1.lock().unwrap().get(key).is_some_and(|at| at.elapsed() < FAILED_KEPT);
@@ -167,7 +167,7 @@ impl<K: Eq + Hash + Clone, V: Clone, const MAX: usize> Kept<K, V, MAX> {
 /// How many of a search's albums, and of its playlists, are opened ahead for their song counts.
 pub const COUNTED: usize = 10;
 
-/// A search's first part ([`yt::InnerTube::search_in_parts`]): albums and playlists final.
+/// A search's first part ([`yt::InnerTube::search_listing`]): albums and playlists final.
 #[derive(Default)]
 struct Firsts {
     found: Mutex<HashMap<String, (Instant, yt::SearchResults)>>,
@@ -181,13 +181,11 @@ pub struct YouTube<H> {
     suggestions: Kept<String, yt::Suggestions, 64>,
     previews: Kept<String, Option<yt::SearchResults>, 64>,
     firsts: Firsts,
-    albums: Kept<String, yt::AlbumPage>,
-    artists: Kept<String, yt::ArtistPage>,
+    pub(crate) albums: Kept<String, yt::AlbumPage>,
+    artists: Kept<String, (yt::ArtistPage, Option<yt::ArtistPage>)>,
     artist_headers: Kept<String, yt::Artist>,
     replay: Mutex<Option<Replay>>,
-    playlist_headers: Kept<String, yt::Playlist>,
-    /// By artist id, the artist's own channel ([`yt::link`]); by channel id, its artist.
-    channels: Kept<String, Option<yt::ArtistPage>>,
+    pub(crate) playlist_headers: Kept<String, yt::Playlist>,
     owners: Kept<String, Option<yt::Artist>>,
 }
 
@@ -197,7 +195,7 @@ where
 {
     pub fn new(http: H) -> Arc<Self> {
         let (searches, firsts) = (Kept::new(), Firsts::default());
-        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, suggestions: Kept::new(), previews: Kept::new(), firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), channels: Kept::new(), owners: Kept::new() })
+        Arc::new(YouTube { http, tube: yt::InnerTube::default(), searches, suggestions: Kept::new(), previews: Kept::new(), firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), owners: Kept::new() })
     }
 
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
@@ -234,7 +232,7 @@ where
     fn searched_for(self: &Arc<Self>, query: &str, ahead: bool) -> Result<yt::SearchResults, Failure> {
         let query = key(query);
         let result = self.searches.get_or(&query, || {
-            Ok(run(self.tube.search_in_parts(&self.http, &query, |first| self.first_found(&query, first, ahead)))?)
+            Ok(run(self.tube.search_listing(&self.http, &query, |first| self.first_found(&query, first, ahead)))?)
         });
         // Publish the completed search before waking callers waiting for song lengths.
         let _guard = self.firsts.found.lock().unwrap();
@@ -307,41 +305,26 @@ where
     }
 
 
-    /// Album `id`'s page when it is kept, None when it failed lately ([`Kept::settled`]).
-    pub fn album_ready(&self, id: &str) -> Option<Option<yt::AlbumPage>> {
-        self.albums.settled(&id.to_string())
-    }
-
-    /// Playlist `id`'s header when it is kept, None when it failed lately ([`Kept::settled`]).
-    pub fn playlist_header_ready(&self, id: &str) -> Option<Option<yt::Playlist>> {
-        self.playlist_headers.settled(&id.to_string())
-    }
-
     pub fn album(&self, id: &str) -> Result<yt::AlbumPage, Failure> {
         self.albums.get_or(&id.to_string(), || Ok(run(self.tube.album(&self.http, id))?))
     }
 
     pub fn artist_header(&self, id: &str) -> Result<yt::Artist, Failure> {
         let key = id.to_string();
-        if let Some(artist) = self.artists.ready_with(&key, |p| p.artist.clone()) {
+        if let Some(artist) = self.artists.ready_with(&key, |p| p.0.artist.clone()) {
             return Ok(artist);
         }
         self.artist_headers.get_or(&key, || Ok(run(self.tube.artist_header(&self.http, id))?))
     }
 
-    pub fn artist(&self, id: &str) -> Result<yt::ArtistPage, Failure> {
-        self.artists.get_or(&id.to_string(), || Ok(run(self.tube.artist(&self.http, id))?))
-    }
-
-    /// The own channel of the artist `page` shows, its videos credited to the artist ([`yt::link`]).
-    pub fn channel_of(&self, page: &yt::ArtistPage) -> Option<yt::ArtistPage> {
-        self.channels.get_or(&page.artist.id, || Ok(run(self.tube.channel_of(&self.http, page))?)).ok().flatten()
+    pub fn artist(&self, id: &str) -> Result<(yt::ArtistPage, Option<yt::ArtistPage>), Failure> {
+        self.artists.get_or(&id.to_string(), || Ok(run(self.tube.artist_with_channel(&self.http, id))?))
     }
 
     /// The artist whose own channel channel `id` is ([`yt::link`]).
     pub fn artist_of(&self, id: &str) -> Option<yt::Artist> {
         self.owners.get_or(&id.to_string(), || {
-            let channel = self.artist(id)?;
+            let (channel, _) = self.artist(id)?;
             Ok(run(self.tube.artist_of(&self.http, &channel))?)
         }).ok().flatten()
     }
@@ -356,10 +339,8 @@ where
         self.playlist_headers.get_or(&id.to_string(), || Ok(run(self.tube.playlist_header(&self.http, id))?))
     }
 
-    /// Song `video` as its radio queue lists it first: there is no call for one song's details.
     pub fn song(&self, video: &str) -> Result<yt::Song, Failure> {
-        let queue = run(self.tube.radio(&self.http, video))?;
-        queue.into_iter().find(|s| s.video_id == video).ok_or_else(|| Failure::NotFound(format!("no song {video}")))
+        run(self.tube.song(&self.http, video))?.ok_or_else(|| Failure::NotFound(format!("no song {video}")))
     }
 
     /// Where `video`'s AAC is, asked anew each time: its URL expires.
@@ -654,7 +635,7 @@ pub mod tests {
         pub pages: Mutex<std::collections::HashMap<String, Vec<u8>>>,
         searches: Option<&'static str>,
         /// Holds a routed queue's answer until it is sent a go.
-        pub queue_held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        queue_held: Mutex<Option<Waker>>,
         pub asked: Mutex<Vec<yt::Request>>,
     }
 
@@ -728,20 +709,38 @@ pub mod tests {
 
         fn send(&self, request: yt::Request) -> impl Future<Output = Result<yt::Response, String>> + Send {
             let routed = if self.routed { self.route(&request) } else { None };
-            if routed.is_some() && request.url.contains("/music/get_queue") {
-                if let Some(held) = &*self.queue_held.lock().unwrap() {
-                    held.recv().ok();
-                }
-            }
+            let queue = routed.is_some() && request.url.contains("/music/get_queue");
             let routed = routed.map(|body| yt::Response { status: 200, body, set_cookies: Vec::new() });
             self.asked.lock().unwrap().push(request);
-            std::future::ready(routed.or_else(|| self.answers.lock().unwrap().pop()).ok_or_else(|| "no answer left".to_string()))
+            let answer = routed.or_else(|| self.answers.lock().unwrap().pop()).ok_or_else(|| "no answer left".to_string());
+            async move {
+                if queue {
+                    std::future::poll_fn(|cx| {
+                        if let Some(waker) = &mut *self.queue_held.lock().unwrap() {
+                            waker.clone_from(cx.waker());
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(())
+                    }).await;
+                }
+                answer
+            }
         }
     }
 
     /// A recorded YouTube answer from innertube-music's fixtures.
     pub fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!("{}/{name}.json", yt::FIXTURES)).unwrap()
+    }
+
+    #[test]
+    fn one_song_only_asks_for_its_own_metadata() {
+        let yt = YouTube::new(Fake::routed(Vec::new()));
+        let song = yt.song("hHZ4ej144rc").unwrap();
+        assert_eq!(song.album.unwrap().name, "Mimo najlepszych chęci");
+        let asked = yt.http.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].url.contains("/music/get_queue?"));
     }
 
     #[test]
@@ -835,30 +834,31 @@ pub mod tests {
 
     #[test]
     fn a_search_s_albums_are_opened_while_its_lengths_are_asked() {
-        let (go, held) = std::sync::mpsc::channel();
-        let yt = YouTube::new(Fake { queue_held: Mutex::new(Some(held)), ..Fake::routed(Vec::new()) });
+        let yt = YouTube::new(Fake { queue_held: Mutex::new(Some(Waker::noop().clone())), ..Fake::routed(Vec::new()) });
         let first = yt.search_first("daft punk").unwrap();
         assert!(!first.albums.is_empty() && !first.playlists.is_empty());
-        let opened = |yt: &YouTube<Fake>| yt.album_ready(&first.albums[0].id).flatten().is_some() && yt.playlist_header_ready(&first.playlists[0].id).flatten().is_some();
+        let asked = yt.http.asked.lock().unwrap();
+        assert!(asked[4].url.contains("/music/get_queue"), "song details start before background counts");
+        drop(asked);
+        let opened = |yt: &YouTube<Fake>| yt.albums.ready(&first.albums[0].id).is_some() && yt.playlist_headers.ready(&first.playlists[0].id).is_some();
         let until = Instant::now() + Duration::from_secs(5);
         while !opened(&yt) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(opened(&yt), "its first album and playlist opened ahead");
         assert!(yt.searches.ready(&key("daft punk")).is_none(), "while the lengths are still asked for");
-        go.send(()).unwrap();
+        yt.http.queue_held.lock().unwrap().take().unwrap().wake();
         assert_eq!(yt.search("daft punk").unwrap().albums, first.albums);
     }
 
     #[test]
     fn a_search_s_songs_wait_for_their_lengths_and_albums() {
-        let (go, held) = std::sync::mpsc::channel();
-        let yt = YouTube::new(Fake { queue_held: Mutex::new(Some(held)), ..Fake::routed(Vec::new()) });
+        let yt = YouTube::new(Fake { queue_held: Mutex::new(Some(Waker::noop().clone())), ..Fake::routed(Vec::new()) });
         let first = yt.search_first("daft punk").unwrap();
         assert!(!first.songs.iter().all(complete), "the fixture's first part lacks some");
         let soon = yt.search_songs("daft punk", first.clone(), Duration::from_millis(30));
         assert!(!soon.songs.is_empty() && soon.songs.iter().all(complete), "past the wait, only the songs that have them");
-        go.send(()).unwrap();
+        yt.http.queue_held.lock().unwrap().take().unwrap().wake();
         let whole = yt.search_songs("daft punk", first.clone(), Duration::from_secs(5));
         assert_eq!(whole.songs.len(), first.songs.len(), "the whole search, every song");
     }

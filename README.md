@@ -76,7 +76,7 @@ cargo run --release
 | `PORT` | `8090` | Port to listen on |
 | `IDS_FILE` | `ids.tsv` (`/data/ids.tsv` in the image) | Where the numeric ids it gives out are kept |
 | `DEEZER_LOOKUP` | `true` | `false` to look nothing up on Deezer (see "Song details") |
-| `COUNT_WAIT_MS` | `0` | How long a search waits, once YouTube's first answers are in, for its songs' lengths and its albums' and playlists' song counts; what is not in by then is left out (0) until searched again |
+| `COUNT_WAIT_MS` | `0` | How long a search waits for album and playlist track counts. Missing counts appear as zero until the pages arrive. Song lengths have a separate three-second limit. |
 | `COVERS_PORT` | unset (`443` in the image) | Port to answer `resources.tidal.com` on over TLS; unset, not at all |
 | `SYSTEM_CA_FILE` | `/etc/ssl/certs/ca-certificates.crt` | The system's authorities, copied into `ca-bundle.crt` |
 | `FAIL_VIDEOS` | empty | YouTube video ids, comma-separated, whose download it refuses (502), to test a provider failure |
@@ -86,7 +86,7 @@ cargo run --release
 | octo-fiesta asks | This server answers from |
 |---|---|
 | `/search/?s=`, `?al=`, `?a=`, `?p=` | One YouTube Music search, kept for ten minutes; the first ten albums' and playlists' pages, opened side by side for their song counts |
-| `/info/?id=` | The song as a listing showed it (else its radio queue's first song), with Deezer's details |
+| `/info/?id=` | The song from its listing or a single-song lookup, with Deezer's details |
 | `/album/?id=` | The album page, with track numbers, and Deezer's details |
 | `/artist/?id=`, `/artist/?f=` | The artist page and its albums |
 | `/playlist/?id=` | The playlist page with all its songs |
