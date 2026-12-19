@@ -1,6 +1,6 @@
-//! The API of a SquidWTF Tidal instance (a hifi-api server), as octo-fiesta's SquidWTF provider asks it
-//! (`Services/SquidWTF/SquidWTFMetadataService.cs`, `SquidWTFDownloadService.cs`) and reads it
-//! (`Models/SquidWTF/TidalApiResponses.cs`), answered from YouTube Music.
+//! The API of a Tidal hifi-api instance, as octo-fiesta's Tidal provider asks it
+//! (`Services/Tidal/TidalHifiApi.cs`) and reads it (`Models/Tidal/TidalApiResponses.cs`), answered from
+//! YouTube Music; and the Bridge API beside it (bridge.rs).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
@@ -16,6 +16,8 @@ use crate::covers::{self, Covers};
 use crate::deezer::{better_date, AlbumFacts, Deezer, SongFacts};
 use crate::ids::{Ids, Kind};
 use crate::youtube::{Failure, Kept, YouTube, COUNTED};
+
+mod bridge;
 
 /// octo-fiesta announces a song whose quality is lossy as AAC (`TidalQuality.ExpectedFormat`).
 const AUDIO_QUALITY: &str = "HIGH";
@@ -37,15 +39,25 @@ enum Route {
     ArtistAlbums(i64),
     Playlist(i64),
     Audio(i64),
-    /// A cover at `resources.tidal.com/images/<cover>/<px>x<px>.jpg`, for a test that sends that host here.
+    /// A cover at `resources.tidal.com/images/<cover>/<px>x<px>.jpg`, for a test that sends that host here,
+    /// and every cover the Bridge API names.
     Image { cover: String, px: u32 },
+    /// A route of the Bridge API (see bridge.rs).
+    Bridge(bridge::Route),
 }
+
+/// What starts a search for a quick preview from YouTube Music's suggestions, which nori's search shows
+/// while the whole search is asked.
+const PREVIEW: &str = "nori-preview:";
 
 fn route(path: &str, query: &str) -> Option<Route> {
     let params: HashMap<String, String> = form_urlencoded::parse(query.as_bytes()).into_owned().collect();
     let text = |key: &str| params.get(key).cloned();
-    // Stock SquidWTF forwards the query to each category, dropping extra parameters.
-    let search = |key, kind, regular: fn(String) -> Route| text(key).map(|q| match q.strip_prefix("nori-preview:") {
+    if let Some(bridge) = bridge::route(path, &params) {
+        return Some(Route::Bridge(bridge));
+    }
+    // octo-fiesta forwards the query to each category, dropping extra parameters.
+    let search = |key, kind, regular: fn(String) -> Route| text(key).map(|q| match q.strip_prefix(PREVIEW) {
         Some(query) => Route::SearchPreview(kind, query.to_string()),
         None => regular(q),
     });
@@ -159,6 +171,8 @@ pub struct Api<H> {
     covers: Covers,
     /// Each song's thumbnail as last listed, to put in its file.
     thumbnails: Mutex<HashMap<i64, String>>,
+    /// The Bridge API's search pages and playlists.
+    bridge: bridge::State,
 }
 
 /// What names an artist's picture by the artist, looked up once it is fetched.
@@ -186,7 +200,7 @@ where
     H::Error: std::fmt::Display,
 {
     pub fn new(youtube: Arc<YouTube<H>>, deezer: Option<Deezer<H>>, covers: Covers, ids: Ids, failing: HashSet<String>) -> Self {
-        Api { youtube, count_wait: COUNT_WAIT, deezer: deezer.map(Arc::new), covers, ids, failing, playlists: Kept::new(), listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()) }
+        Api { youtube, count_wait: COUNT_WAIT, deezer: deezer.map(Arc::new), covers, ids, failing, playlists: Kept::new(), listed: Mutex::new(HashMap::new()), thumbnails: Mutex::new(HashMap::new()), bridge: bridge::State::default() }
     }
 
     /// The answer to `path?query`; `host` is the address octo-fiesta reached this server at.
@@ -202,6 +216,9 @@ where
 
     /// Prepare one likely completion and the leading album's credits alongside the search.
     pub fn after(&self, path: &str, query: &str) {
+        if let Some(Route::Bridge(bridge::Route::Search(search))) = route(path, query) {
+            return self.bridge_after(&search);
+        }
         if let Some(Route::SearchSongs(q)) = route(path, query) {
             if q.chars().count() >= GUESSED_FROM {
                 self.youtube.guess(&q);
@@ -284,6 +301,7 @@ where
     fn routed(&self, route: Route, host: &str) -> Result<Answer<'_>, Failure> {
         let data = |v: serde_json::Value| Ok(Answer::Json(200, json!({ "version": "2.0", "data": v }).to_string()));
         match route {
+            Route::Bridge(route) => self.bridge(route, host),
             Route::SearchPreview(kind, q) => {
                 let found = self.youtube.preview(&q);
                 match kind {
@@ -308,12 +326,7 @@ where
                 // Search cards don't count an album's songs; its page does, opened ahead (and kept for
                 // when it is opened).
                 let found = self.search_first(&q)?.albums;
-                self.covers.warm_rows(found.iter().filter_map(|a| a.thumbnail.as_deref()), 2);
-                let ids: Vec<String> = found.iter().take(COUNTED).map(|a| a.id.clone()).collect();
-                let counts = self.when_ready(&ids, &self.youtube.albums,
-                    |p| p.songs.iter().filter(|s| downloadable(s)).count(), |me, id| { me.album(id).ok(); });
-                let albums: Vec<AlbumRef> = found.iter().enumerate().map(|(i, a)| self.album_ref(a, counts.get(i).copied().flatten().unwrap_or(0))).collect();
-                data(json!({ "albums": listing(albums) }))
+                data(json!({ "albums": listing(self.counted_albums(&found)) }))
             }
             Route::SearchArtists(q) => {
                 // An artist whose picture the search has not come with yet is given one looked up when
@@ -324,15 +337,7 @@ where
             Route::SearchPlaylists(q) => {
                 // Search cards don't count a playlist's songs; each one's header does, opened ahead.
                 let found = self.search_first(&q)?.playlists;
-                self.covers.warm_rows(found.iter().filter_map(|a| a.thumbnail.as_deref()), 1);
-                let ids: Vec<String> = found.iter().take(COUNTED).map(|p| p.id.clone()).collect();
-                let headers = self.when_ready(&ids, &self.youtube.playlist_headers, Clone::clone, |me, id| {
-                    me.playlist_header(id).ok();
-                });
-                let headed: Vec<yt::Playlist> = headers.into_iter().zip(&found).map(|(header, p)| {
-                    yt::Playlist { song_count: header.as_ref().and_then(|h| h.song_count).or(p.song_count), author: p.author.clone().or_else(|| header?.author), ..p.clone() }
-                }).chain(found.iter().skip(COUNTED).cloned()).collect();
-                let playlists: Vec<PlaylistRef> = headed.iter().map(|p| self.playlist_ref(p, None)).collect();
+                let playlists: Vec<PlaylistRef> = self.headed_playlists(&found).iter().map(|p| self.playlist_ref(p, None)).collect();
                 data(json!({ "playlists": listing(playlists) }))
             }
             Route::Playlist(n) => {
@@ -348,33 +353,13 @@ where
                     items: Vec<Item>,
                 }
                 let body = self.playlists.get_or(&n, || {
-                    let page = self.youtube.playlist(&self.youtube_id(Kind::Playlist, n)?)?;
-                    let songs: Vec<_> = page.songs.iter().filter(|s| downloadable(s)).collect();
-                    self.covers.warm_rows(songs.iter().filter_map(|s| s.thumbnail.as_deref()), 6);
-                    let playlist = self.playlist_ref(&page.playlist, Some(&songs));
-                    let items = songs.into_iter().map(|s| Item { r#type: "track", item: self.track(s, None) }).collect();
+                    let (playlist, tracks) = self.playlist_items(n)?;
+                    let items = tracks.into_iter().map(|item| Item { r#type: "track", item }).collect();
                     serde_json::to_string(&Page { version: "2.0", playlist, items }).map(Arc::new).map_err(|e| Failure::Upstream(e.to_string()))
                 })?;
                 Ok(Answer::Json(200, (*body).clone()))
             }
-            Route::Info(n) => {
-                let known = self.listed.lock().unwrap().get(&n).cloned();
-                let mut track = match known {
-                    Some(t) => t,
-                    None => self.track(&self.youtube.song(&self.youtube_id(Kind::Song, n)?)?, None),
-                };
-                if let Some(album) = &track.album {
-                    self.prepare_album(album);
-                }
-                let album = track.album.as_ref().map(|a| a.title.clone());
-                if let Some(facts) = self.deezer.as_ref().and_then(|d| d.song(&artist_name(&track), &track.title, album.as_deref(), track.duration)) {
-                    if let Some(a) = track.album.as_mut() {
-                        a.release_date = better_date(a.release_date.as_deref(), facts.release_date.as_deref());
-                    }
-                    enrich(&mut track, &facts);
-                }
-                data(json!(track))
-            }
+            Route::Info(n) => data(json!(self.info(n)?)),
             Route::Track(n) => {
                 let video = self.youtube_id(Kind::Song, n)?;
                 if self.failing.contains(&video) {
@@ -392,49 +377,9 @@ where
                 }))
             }
             Route::Album(n) => {
-                let id = self.youtube_id(Kind::Album, n)?;
-                if let Some(video) = id.strip_prefix(VIDEO) {
-                    let listed = self.listed.lock().unwrap().get(&self.ids.number(Kind::Song, video)).cloned();
-                    if let Some(track) = listed.filter(|t| t.album.as_ref().is_some_and(|a| a.id == n)) {
-                        let mut v = json!(track.album);
-                        v["items"] = json!([{ "type": "track", "item": track }]);
-                        return data(v);
-                    }
-                    let mut song = self.youtube.song(video)?;
-                    // A video of an artist's own channel is the artist's.
-                    if let Some(channel) = song.artists.first().map(|a| yt::Artist { id: a.id.clone(), name: a.name.clone(), thumbnail: None }) {
-                        if let Some(artist) = self.youtube.artist_of(&channel.id) {
-                            yt::link::credit(std::slice::from_mut(&mut song), &channel, &artist);
-                        }
-                    }
-                    let album = self.video_release(&song, &self.artists(&song.artists));
-                    let track = self.track(&song, Some(&album));
-                    let mut v = json!(album);
-                    v["items"] = json!([{ "type": "track", "item": track }]);
-                    return data(v);
-                }
-                let (page, facts) = match &self.deezer {
-                    Some(deezer) => Self::album(&self.youtube, deezer, &id, None)?,
-                    None => (self.youtube.album(&id)?, None),
-                };
-                let songs: Vec<&yt::Song> = page.songs.iter().filter(|s| downloadable(s)).collect();
-                if let Some(base) = &page.album.thumbnail {
-                    self.covers.warm(covers::url(base, covers::DISPLAY));
-                }
-                let mut album = self.album_ref(&page.album, songs.len());
-                if let Some(f) = &facts {
-                    album.upc = f.upc.clone();
-                    album.release_date = better_date(album.release_date.as_deref(), f.release_date.as_deref());
-                }
-                let items: Vec<_> = songs.iter().enumerate().map(|(i, s)| {
-                    let mut track = self.track(s, Some(&album));
-                    if let Some(f) = facts.as_ref().and_then(|f| f.song(i, &s.title, s.duration)) {
-                        enrich(&mut track, f);
-                    }
-                    json!({ "type": "track", "item": track })
-                }).collect();
+                let (album, tracks) = self.album_items(n)?;
                 let mut v = json!(album);
-                v["items"] = json!(items);
+                v["items"] = json!(tracks.into_iter().map(|item| json!({ "type": "track", "item": item })).collect::<Vec<_>>());
                 data(v)
             }
             Route::Artist(n) => {
@@ -443,39 +388,10 @@ where
                 Ok(Answer::Json(200, json!({ "version": "2.0", "artist": self.artist_ref(&a.id, &a.name, a.thumbnail.as_deref()), "cover": cover }).to_string()))
             }
             Route::ArtistAlbums(n) => {
-                let (page, channel) = self.youtube.artist(&self.youtube_id(Kind::Artist, n)?)?;
-                if let Some(deezer) = &self.deezer {
-                    for album in &page.albums {
-                        deezer.list_album(album);
-                    }
-                }
-                self.covers.warm_rows(page.albums.iter().filter_map(|a| a.thumbnail.as_deref()), 6);
-                let mut albums: Vec<AlbumRef> = page.albums.iter().map(|a| self.album_ref(a, 0)).collect();
-                albums.extend(self.video_releases(&page, channel.as_ref()));
+                let (_, albums) = self.artist_albums(n)?;
                 Ok(Answer::Json(200, json!({ "version": "2.0", "albums": listing(albums) }).to_string()))
             }
-            Route::Audio(n) => {
-                if let Some((length, body)) = self.youtube.replay(n) {
-                    return Ok(Answer::Audio { length, body: Box::new(body) });
-                }
-                let video = self.youtube_id(Kind::Song, n)?;
-                let thumbnail = self.thumbnails.lock().unwrap().get(&n).cloned();
-                // On a cold start the metadata reply also supplies the visitor ID for the player.
-                let thumbnail = thumbnail.or_else(|| self.youtube.song(&video).ok()?.thumbnail);
-                let (length, rest, first, cover) = std::thread::scope(|scope| {
-                    let picture = thumbnail.as_deref().map(|t| scope.spawn(move || self.image(t, covers::LARGE)));
-                    let audio = self.youtube.audio(&video)?;
-                    let length = audio.length;
-                    let mut rest = self.youtube.parts(audio);
-                    let first = crate::mp4::movie_header(&mut rest, length).map_err(|e| Failure::Upstream(e.to_string()))?;
-                    let cover = picture.and_then(|job| job.join().ok().flatten());
-                    Ok::<_, Failure>((length, rest, first, cover))
-                })?;
-                let from = first.len() as u64;
-                let first = cover.and_then(|image| crate::mp4::with_cover(&first, &image)).unwrap_or(first);
-                let length = length - from + first.len() as u64;
-                Ok(Answer::Audio { length, body: self.youtube.remember(n, length, Cursor::new(first).chain(rest)) })
-            }
+            Route::Audio(n) => self.audio(n),
             Route::Image { cover, px } => {
                 let mut base = unhex(&cover).ok_or_else(|| Failure::NotFound(format!("no cover {cover}")))?;
                 if let Some(artist) = base.strip_prefix(ARTIST_PICTURE) {
@@ -485,6 +401,139 @@ where
                 Ok(Answer::Image(image.to_vec()))
             }
         }
+    }
+
+    /// Song `n` as `/info` gives it: as last listed, else looked up, with what Deezer knows of it.
+    fn info(&self, n: i64) -> Result<Track, Failure> {
+        let known = self.listed.lock().unwrap().get(&n).cloned();
+        let mut track = match known {
+            Some(t) => t,
+            None => self.track(&self.youtube.song(&self.youtube_id(Kind::Song, n)?)?, None),
+        };
+        if let Some(album) = &track.album {
+            self.prepare_album(album);
+        }
+        let album = track.album.as_ref().map(|a| a.title.clone());
+        if let Some(facts) = self.deezer.as_ref().and_then(|d| d.song(&artist_name(&track), &track.title, album.as_deref(), track.duration)) {
+            if let Some(a) = track.album.as_mut() {
+                a.release_date = better_date(a.release_date.as_deref(), facts.release_date.as_deref());
+            }
+            enrich(&mut track, &facts);
+        }
+        Ok(track)
+    }
+
+    /// Album `n` and its songs, with what Deezer knows of them; a video's own release holds the video.
+    fn album_items(&self, n: i64) -> Result<(AlbumRef, Vec<Track>), Failure> {
+        let id = self.youtube_id(Kind::Album, n)?;
+        if let Some(video) = id.strip_prefix(VIDEO) {
+            let listed = self.listed.lock().unwrap().get(&self.ids.number(Kind::Song, video)).cloned();
+            if let Some(track) = listed.filter(|t| t.album.as_ref().is_some_and(|a| a.id == n)) {
+                return Ok((track.album.clone().expect("filtered on its album"), vec![track]));
+            }
+            let mut song = self.youtube.song(video)?;
+            // A video of an artist's own channel is the artist's.
+            if let Some(channel) = song.artists.first().map(|a| yt::Artist { id: a.id.clone(), name: a.name.clone(), thumbnail: None }) {
+                if let Some(artist) = self.youtube.artist_of(&channel.id) {
+                    yt::link::credit(std::slice::from_mut(&mut song), &channel, &artist);
+                }
+            }
+            let album = self.video_release(&song, &self.artists(&song.artists));
+            let track = self.track(&song, Some(&album));
+            return Ok((album, vec![track]));
+        }
+        let (page, facts) = match &self.deezer {
+            Some(deezer) => Self::album(&self.youtube, deezer, &id, None)?,
+            None => (self.youtube.album(&id)?, None),
+        };
+        let songs: Vec<&yt::Song> = page.songs.iter().filter(|s| downloadable(s)).collect();
+        if let Some(base) = &page.album.thumbnail {
+            self.covers.warm(covers::url(base, covers::DISPLAY));
+        }
+        let mut album = self.album_ref(&page.album, songs.len());
+        if let Some(f) = &facts {
+            album.upc = f.upc.clone();
+            album.release_date = better_date(album.release_date.as_deref(), f.release_date.as_deref());
+        }
+        let tracks = songs.iter().enumerate().map(|(i, s)| {
+            let mut track = self.track(s, Some(&album));
+            if let Some(f) = facts.as_ref().and_then(|f| f.song(i, &s.title, s.duration)) {
+                enrich(&mut track, f);
+            }
+            track
+        }).collect();
+        Ok((album, tracks))
+    }
+
+    /// Playlist `n` and all its songs.
+    fn playlist_items(&self, n: i64) -> Result<(PlaylistRef, Vec<Track>), Failure> {
+        let page = self.youtube.playlist(&self.youtube_id(Kind::Playlist, n)?)?;
+        let songs: Vec<_> = page.songs.iter().filter(|s| downloadable(s)).collect();
+        self.covers.warm_rows(songs.iter().filter_map(|s| s.thumbnail.as_deref()), 6);
+        let playlist = self.playlist_ref(&page.playlist, Some(&songs));
+        let tracks = songs.into_iter().map(|s| self.track(s, None)).collect();
+        Ok((playlist, tracks))
+    }
+
+    /// Artist `n`'s page and releases, its videos (or its own channel's) as one-song releases after them.
+    fn artist_albums(&self, n: i64) -> Result<(yt::ArtistPage, Vec<AlbumRef>), Failure> {
+        let (page, channel) = self.youtube.artist(&self.youtube_id(Kind::Artist, n)?)?;
+        if let Some(deezer) = &self.deezer {
+            for album in &page.albums {
+                deezer.list_album(album);
+            }
+        }
+        self.covers.warm_rows(page.albums.iter().filter_map(|a| a.thumbnail.as_deref()), 6);
+        let mut albums: Vec<AlbumRef> = page.albums.iter().map(|a| self.album_ref(a, 0)).collect();
+        albums.extend(self.video_releases(&page, channel.as_ref()));
+        Ok((page, albums))
+    }
+
+    /// A search's albums, the first [`COUNTED`] counted from their pages, opened ahead (and kept for
+    /// when they are opened): search cards don't count an album's songs.
+    fn counted_albums(&self, found: &[yt::Album]) -> Vec<AlbumRef> {
+        self.covers.warm_rows(found.iter().filter_map(|a| a.thumbnail.as_deref()), 2);
+        let ids: Vec<String> = found.iter().take(COUNTED).map(|a| a.id.clone()).collect();
+        let counts = self.when_ready(&ids, &self.youtube.albums,
+            |p| p.songs.iter().filter(|s| downloadable(s)).count(), |me, id| { me.album(id).ok(); });
+        found.iter().enumerate().map(|(i, a)| self.album_ref(a, counts.get(i).copied().flatten().unwrap_or(0))).collect()
+    }
+
+    /// A search's playlists, the first [`COUNTED`] with the song count and author of their headers, opened
+    /// ahead: search cards don't count a playlist's songs.
+    fn headed_playlists(&self, found: &[yt::Playlist]) -> Vec<yt::Playlist> {
+        self.covers.warm_rows(found.iter().filter_map(|a| a.thumbnail.as_deref()), 1);
+        let ids: Vec<String> = found.iter().take(COUNTED).map(|p| p.id.clone()).collect();
+        let headers = self.when_ready(&ids, &self.youtube.playlist_headers, Clone::clone, |me, id| {
+            me.playlist_header(id).ok();
+        });
+        headers.into_iter().zip(found).map(|(header, p)| {
+            yt::Playlist { song_count: header.as_ref().and_then(|h| h.song_count).or(p.song_count), author: p.author.clone().or_else(|| header?.author), ..p.clone() }
+        }).chain(found.iter().skip(COUNTED).cloned()).collect()
+    }
+
+    /// Song `n`'s audio, AAC in MP4 with its cover inside, as one file of known length.
+    fn audio(&self, n: i64) -> Result<Answer<'_>, Failure> {
+        if let Some((length, body)) = self.youtube.replay(n) {
+            return Ok(Answer::Audio { length, body: Box::new(body) });
+        }
+        let video = self.youtube_id(Kind::Song, n)?;
+        let thumbnail = self.thumbnails.lock().unwrap().get(&n).cloned();
+        // On a cold start the metadata reply also supplies the visitor ID for the player.
+        let thumbnail = thumbnail.or_else(|| self.youtube.song(&video).ok()?.thumbnail);
+        let (length, rest, first, cover) = std::thread::scope(|scope| {
+            let picture = thumbnail.as_deref().map(|t| scope.spawn(move || self.image(t, covers::LARGE)));
+            let audio = self.youtube.audio(&video)?;
+            let length = audio.length;
+            let mut rest = self.youtube.parts(audio);
+            let first = crate::mp4::movie_header(&mut rest, length).map_err(|e| Failure::Upstream(e.to_string()))?;
+            let cover = picture.and_then(|job| job.join().ok().flatten());
+            Ok::<_, Failure>((length, rest, first, cover))
+        })?;
+        let from = first.len() as u64;
+        let first = cover.and_then(|image| crate::mp4::with_cover(&first, &image)).unwrap_or(first);
+        let length = length - from + first.len() as u64;
+        Ok(Answer::Audio { length, body: self.youtube.remember(n, length, Cursor::new(first).chain(rest)) })
     }
 
     fn image(&self, thumbnail: &str, px: u32) -> Option<Arc<Vec<u8>>> {
@@ -681,24 +730,24 @@ mod tests {
     use crate::ids::tests::scratch;
     use crate::youtube::tests::{fixture, Fake};
 
-    fn api(name: &str, answers: Vec<(u16, Vec<u8>)>) -> Api<Fake> {
+    pub(super) fn api(name: &str, answers: Vec<(u16, Vec<u8>)>) -> Api<Fake> {
         Api::new(YouTube::new(Fake::new(answers)), None, Covers::new(), Ids::open(scratch(name)).unwrap(), HashSet::from(["failing".to_string()]))
     }
 
     /// An API whose YouTube answers searches and the pages opened ahead of them by what they ask
     /// ([`Fake::routed`]), and anything else with `rest` in turn.
-    fn routed_api(name: &str, rest: Vec<(u16, Vec<u8>)>) -> Api<Fake> {
+    pub(super) fn routed_api(name: &str, rest: Vec<(u16, Vec<u8>)>) -> Api<Fake> {
         Api::new(YouTube::new(Fake::routed(rest)), None, Covers::new(), Ids::open(scratch(name)).unwrap(), HashSet::new())
     }
 
-    fn json(answer: Answer<'_>) -> (u16, Value) {
+    pub(super) fn json(answer: Answer<'_>) -> (u16, Value) {
         match answer {
             Answer::Json(status, body) => (status, serde_json::from_str(&body).unwrap()),
             _ => panic!("not JSON"),
         }
     }
 
-    fn ok<H: crate::youtube::Ranges + Send + Sync + 'static>(api: &Api<H>, path: &str, query: &str) -> Value
+    pub(super) fn ok<H: crate::youtube::Ranges + Send + Sync + 'static>(api: &Api<H>, path: &str, query: &str) -> Value
     where
         H::Error: std::fmt::Display,
     {

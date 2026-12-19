@@ -1,6 +1,6 @@
-//! A cover put into YouTube's AAC before octo-fiesta downloads it. octo-fiesta fetches a SquidWTF Tidal
+//! A cover put into YouTube's AAC before octo-fiesta downloads it. octo-fiesta's Tidal provider fetches a
 //! cover from `resources.tidal.com` only, which has none of YouTube's, and keeps a cover already in the
-//! file when its own fetch fails; so a song lands in the library with its cover.
+//! file when its own fetch fails; so a song lands in the library with its cover whichever way it came.
 //!
 //! YouTube's AAC is fragmented MP4: `ftyp`, `moov` (no samples of its own), `sidx`, then `moof`/`mdat`
 //! pairs. Fragments find their data from their own `moof` and `sidx` counts from its own end, so a

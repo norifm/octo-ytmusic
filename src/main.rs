@@ -1,6 +1,6 @@
-//! octo-ytmusic: YouTube Music behind the API of a SquidWTF Tidal instance, so an unmodified
-//! octo-fiesta (`MUSIC_SERVICE=SquidWTF`, `SQUIDWTF_SOURCE=Tidal`, `SQUIDWTF_INSTANCE=<this server>`)
-//! searches, browses and downloads from it. The server caches YouTube's answers for ten minutes. An
+//! octo-ytmusic: YouTube Music behind octo-fiesta's Bridge API (`MUSIC_SERVICE=Bridge`,
+//! `BRIDGE_URL=<this server>`), and behind the API of a Tidal hifi-api instance for an octo-fiesta
+//! without it (`MUSIC_SERVICE=Tidal`, `TIDAL_HIFI_API_URL=<this server>`). The server caches YouTube's answers for ten minutes. An
 //! account page (`ACCOUNT_PORT`) signs it in to a YouTube Music account in a browser it runs.
 
 mod account;

@@ -1,10 +1,15 @@
 # octo-ytmusic
 
-YouTube Music as a provider for [octo-fiesta](https://github.com/V1ck3s/octo-fiesta), with no
-changes to octo-fiesta. It needs no fork, and no account unless you want your own Home and library.
+YouTube Music as a provider for [octo-fiesta](https://github.com/V1ck3s/octo-fiesta). You can search
+for songs, albums, artists and playlists, page through a search's results, and download songs to your
+library. It needs no account unless you want your own Home and library.
 
-Point octo-fiesta's SquidWTF provider at this server as a Tidal instance. You can search for
-songs, albums, artists and playlists and download songs to your library.
+octo-fiesta reaches it in one of two ways:
+
+- **Bridge** (recommended): octo-fiesta's Bridge provider, a small HTTP API for self-hosted catalogs
+  (`docs/bridge-provider.md` in octo-fiesta). Two settings, search paging, and covers without extra setup.
+- **Tidal hifi-api**: for an octo-fiesta without the Bridge provider. This server answers as a
+  self-hosted Tidal hifi-api instance; covers while browsing need a network alias and a certificate.
 
 The server uses [innertube-music](https://github.com/filipton/innertube-music), the same crate as
 nori's YouTube Music plugin. It browses YouTube Music as a visitor, so everyone on the server gets
@@ -12,7 +17,7 @@ the same regional picks, until you [sign in](#sign-in-to-youtube-music) on its a
 
 ## Plug it in
 
-Add it next to octo-fiesta in the same Compose file:
+Add it next to octo-fiesta in the same Compose file, and point octo-fiesta's Bridge provider at it:
 
 ```yaml
 services:
@@ -26,44 +31,47 @@ services:
     volumes:
       - ./octo-ytmusic-data:/data   # ids.tsv and the covers' certificate authority
       - ./octo-ytmusic-account:/account   # the signed-in session, apart from what octo-fiesta mounts
-    networks:
-      default:
-        aliases: [resources.tidal.com]   # covers while browsing, see "Covers"
 
   octo-fiesta:
     # ... as it is, plus:
     depends_on:
       octo-ytmusic: {condition: service_healthy}
     environment:
+      - Subsonic__MusicService=Bridge
+      - Bridge__Url=http://octo-ytmusic:8090
+```
+
+At startup octo-fiesta's log shows `Bridge: REACHABLE` with `octo-ytmusic` as the bridge's name. A
+search in your music app then lists YouTube Music songs, and scrolling past the first page loads more.
+
+octo-fiesta announces every song as AAC (`audio/mp4`, 128 kbps) before it is downloaded, as this
+server tells it, and saves it as `.m4a`.
+
+### With the Tidal hifi-api provider
+
+An octo-fiesta without the Bridge provider can use its Tidal provider with a hifi-api instance
+instead. Add the covers alias and certificate (see [Covers](#covers-with-the-tidal-hifi-api-provider))
+to the Compose file above, and give octo-fiesta these settings instead of the Bridge's:
+
+```yaml
+  octo-ytmusic:
+    # ... as above, plus:
+    networks:
+      default:
+        aliases: [resources.tidal.com]   # covers while browsing
+
+  octo-fiesta:
+    # ... as above, but:
+    environment:
+      - Subsonic__MusicService=Tidal
+      - Tidal__HifiApiUrl=http://octo-ytmusic:8090
       - SSL_CERT_FILE=/octo-ytmusic/ca-bundle.crt
     volumes:
       - ./octo-ytmusic-data:/octo-ytmusic:ro
 ```
 
-Then set these in octo-fiesta's `.env` (its `docker-compose.yml` maps the names):
-
-```sh
-MUSIC_SERVICE=SquidWTF
-SQUIDWTF_SOURCE=Tidal
-SQUIDWTF_INSTANCE=http://octo-ytmusic:8090
-SQUIDWTF_QUALITY=HIGH
-SQUIDWTF_INSTANCE_TIMEOUT=25
-```
-
-Without octo-fiesta's Compose file, the same settings are `Subsonic__MusicService=SquidWTF`,
-`SquidWTF__Source=Tidal`, `SquidWTF__Instances__0=http://octo-ytmusic:8090`,
-`SquidWTF__Quality=HIGH` and `SquidWTF__InstanceTimeoutSeconds=25`.
-
-The default timeout is 5 seconds. A large playlist can take longer because YouTube sends only
-100 songs per page. The example gives octo-ytmusic 25 seconds to answer.
-
-`SQUIDWTF_QUALITY=HIGH` matches what the server delivers (AAC). octo-fiesta then never takes a
-downloaded song for one below the configured quality, so `AUTO_UPGRADE_QUALITY` never downloads it
-again.
-
-At startup octo-fiesta logs `SquidWTF Provider: DEPRECATED`. The public servers have stopped
-serving full tracks. The provider still accepts a self-hosted instance, but upstream may remove
-the provider. Pin a working octo-fiesta image if you depend on it.
+With octo-fiesta's own Compose file, set `MUSIC_SERVICE=Tidal` and `TIDAL_HIFI_API_URL` in its `.env`.
+This way a search shows its first page only.
 
 Each push to `main` publishes `ghcr.io/norifm/octo-ytmusic:latest` (and a `sha-…` tag); a `v*` tag
 also publishes that version and makes a GitHub release.
@@ -86,7 +94,7 @@ cargo run --release
 | `NOVNC_DIR` | `/usr/share/novnc` | noVNC's `core` and `vendor` folders, which show the browser on the page |
 | `DEEZER_LOOKUP` | `true` | `false` to look nothing up on Deezer (see "Song details") |
 | `COUNT_WAIT_MS` | `0` | How long a search waits for album and playlist track counts. Missing counts appear as zero until the pages arrive. Song lengths have a separate three-second limit. |
-| `COVERS_PORT` | unset (`443` in the image) | Port to answer `resources.tidal.com` on over TLS; unset, not at all |
+| `COVERS_PORT` | unset (`443` in the image) | Port to answer `resources.tidal.com` on over TLS (the Tidal hifi-api provider's covers); unset, not at all |
 | `SYSTEM_CA_FILE` | `/etc/ssl/certs/ca-certificates.crt` | The system's authorities, copied into `ca-bundle.crt` |
 | `FAIL_VIDEOS` | empty | YouTube video ids, comma-separated, whose download it refuses (502), to test a provider failure |
 
@@ -94,7 +102,7 @@ cargo run --release
 
 Search for `ytmusic:home` in your music app. The bridge returns YouTube Music's Home recommendations
 as songs, albums, artists and playlists. Each item appears once per category, in the order YouTube
-suggested it. The bridge shares one feed across the four searches for ten minutes.
+suggested it. The bridge keeps the feed for ten minutes.
 
 By default, YouTube chooses the country. For example, to get picks from Japan, set
 `YTMUSIC_COUNTRY=JP` in the Compose project's `.env` with the configuration above, then run
@@ -137,10 +145,34 @@ the page off the network, publish it as `"127.0.0.1:8091:8091"`. Then reach it t
 
 ## What octo-fiesta gets
 
+Through the Bridge provider:
+
 | octo-fiesta asks | This server answers from |
 |---|---|
-| `/search/?s=`, `?al=`, `?a=`, `?p=` | One YouTube Music search, kept for ten minutes; the first ten albums' and playlists' pages, opened side by side for their song counts |
-| `/info/?id=` | The song from its listing or a single-song lookup, with Deezer's details |
+| `/` | Its name, and the format of its audio |
+| `/search?q=&songs=&songOffset=…` | One YouTube Music search, kept for ten minutes; the first ten albums' and playlists' pages, opened side by side for their song counts |
+| `/songs/<id>` | The song from its listing or a single-song lookup, with Deezer's details |
+| `/albums/<id>` | The album page, with track numbers, and Deezer's details |
+| `/artists/<id>` | The artist page and its albums |
+| `/playlists/<id>` | The playlist page with all its songs |
+| `/songs/<id>/audio` | YouTube's AAC (128 kbps in MP4) with the cover embedded |
+| `/songs/<id>/radio`, `/artists/<id>/similar` | YouTube Music's radio after a song, and the artist page's similar artists |
+| `/images/<cover>/<size>.jpg` | The YouTube cover at that size, square |
+
+Ids are YouTube's own: a video id for a song, `MPREb_…` for an album (`video:<video id>` for a
+video's own one-song release), a channel id for an artist and a playlist id.
+
+The request that opens a search gets one page of YouTube Music's results of each kind, about twenty,
+read side by side, as fast as a search without paging, even when it asks for more. A later request goes
+on from what the earlier ones listed and reads YouTube's next page of songs or albums only then, so
+nothing is listed twice. Artists and playlists have one page.
+
+Through the Tidal hifi-api provider:
+
+| octo-fiesta asks | This server answers from |
+|---|---|
+| `/search/?s=`, `?al=`, `?a=`, `?p=` | The same search, one page of each kind |
+| `/info/?id=` | The song, with Deezer's details |
 | `/album/?id=` | The album page, with track numbers, and Deezer's details |
 | `/artist/?id=`, `/artist/?f=` | The artist page and its albums |
 | `/playlist/?id=` | The playlist page with all its songs |
@@ -160,7 +192,7 @@ On a Nori build with preview support, open the server profile's advanced setting
 `X-Nori-Search: octo-ytmusic` to the extra headers. Use this only for an octo-fiesta server
 configured with this bridge. Leave it out for a direct Navidrome connection.
 
-Nori sends two searches together. Stock octo-fiesta forwards the query starting with
+Nori sends two searches together. octo-fiesta forwards the query starting with
 `nori-preview:` to this server, which strips the prefix and returns up to five matches from
 YouTube Music suggestions. The ordinary search includes Navidrome and replaces the preview
 as soon as it finishes. If suggestions have no usable matches, Nori waits for that search.
@@ -193,18 +225,19 @@ seconds), leaves it as YouTube gave it.
 
 ## Ids
 
-The imitated API names everything by 64-bit integers; YouTube uses strings. Each YouTube id gets a
-number derived from it, and the pairs are kept in `IDS_FILE`. octo-fiesta stores the numbers in its
-mappings, so keep the file. Without it, the server answers 404 for the numbers it gave out before.
-The numbers are a hash of the YouTube id, so a new server hands out the same numbers again.
+The Bridge API names everything by YouTube's own ids. The Tidal hifi-api names everything by 64-bit
+integers instead: each YouTube id gets a number derived from it, and the pairs are kept in `IDS_FILE`.
+octo-fiesta stores the numbers in its mappings, so keep the file. Without it, the server answers 404
+for the numbers it gave out before. The numbers are a hash of the YouTube id, so a new server hands
+out the same numbers again.
 
-Errors use hifi-api's statuses: 404 for an unknown id, 403 for a song YouTube will not play, 502 when
-YouTube cannot be asked. octo-fiesta takes a 404 as an answer and any other error as a broken
-instance.
+Errors: 404 for an unknown id or route, 403 for a song YouTube will not play, 502 when YouTube cannot
+be asked. octo-fiesta takes a 404 as an answer and any other error as a failure.
 
-## Covers
+## Covers with the Tidal hifi-api provider
 
-octo-fiesta builds every album and song cover address itself, on
+The Bridge API names covers on this server, which octo-fiesta fetches as they are. With the Tidal
+hifi-api provider, octo-fiesta builds every album and song cover address itself, on
 `https://resources.tidal.com/images/<cover>/<size>.jpg`. With the Compose setup above, that name
 reaches this server on octo-fiesta's network (the alias), and the server answers it over TLS with the
 YouTube cover. octo-fiesta trusts it through `ca-bundle.crt`: the system's authorities plus one the
@@ -228,14 +261,13 @@ Artist pictures also work. Covers for songs outside the library stay blank while
 
 ## What it does not do
 
-- Genres: octo-fiesta reads none from a SquidWTF Tidal instance.
+- Genres: YouTube Music gives none.
 - Age-restricted videos: YouTube refuses them to a visitor (403), and downloads are a visitor's
   even when the bridge is signed in.
 - Live streams: they never end, so they are left out of every listing.
 - Track numbers for a song found by a search: 0, unless octo-fiesta read its album page first (it
   does before a download).
-- Quality settings: every song is YouTube's AAC 128 kbps. octo-fiesta names the quality of a
-  `HIGH` download `AAC_320` itself; the file is what it is, and Navidrome shows its real bitrate.
+- Quality settings: every song is YouTube's AAC 128 kbps. Navidrome shows its real bitrate.
 
 ## Tested with
 

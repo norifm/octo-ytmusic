@@ -51,7 +51,7 @@ fn home_results(shelves: Vec<yt::Shelf>) -> yt::SearchResults {
 }
 
 /// How long an answer is reused.
-const KEEP: Duration = Duration::from_secs(600);
+pub(crate) const KEEP: Duration = Duration::from_secs(600);
 
 /// How many answers a [`Kept`] holds before those past their time are let go.
 const PRUNE_AT: usize = 256;
@@ -91,7 +91,7 @@ pub struct Audio {
 }
 
 /// The AAC in MP4 of a stream: 128 kbps (itag 140), else the richest one whose length YouTube gives.
-/// innertube-music picks Opus in WebM to play, which octo-fiesta's SquidWTF path would save as `.mp3`;
+/// innertube-music picks Opus in WebM to play, which octo-fiesta's Tidal provider would save as `.mp3`;
 /// the same answer lists the AAC beside it.
 pub fn aac(stream: &yt::Stream) -> Option<Audio> {
     let sized = || stream.formats.iter().filter(|f| f.mime.starts_with("audio/mp4") && f.length.is_some());
@@ -106,7 +106,7 @@ fn complete(s: &yt::Song) -> bool {
 
 
 /// The search `query` stands for: YouTube finds the same whatever its case and spacing.
-fn key(query: &str) -> String {
+pub(crate) fn key(query: &str) -> String {
     query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
@@ -133,6 +133,12 @@ type Entry<V> = Arc<OnceLock<(Instant, Result<V, Failure>)>>;
 /// Callers already waiting on a request share its result, including a failure.
 /// A later request can try again immediately.
 pub struct Kept<K, V, const MAX: usize = { usize::MAX }>(Mutex<HashMap<K, Entry<V>>>);
+
+impl<K, V, const MAX: usize> Default for Kept<K, V, MAX> {
+    fn default() -> Self {
+        Kept(Mutex::new(HashMap::new()))
+    }
+}
 
 impl<K: Eq + Hash + Clone, V: Clone, const MAX: usize> Kept<K, V, MAX> {
     pub fn new() -> Self {
@@ -379,6 +385,7 @@ where
                 albums: albums.join().map_err(|_| lost("albums"))??,
                 artists: artists.join().map_err(|_| lost("artists"))??,
                 playlists,
+                ..Default::default()
             })
         })
     }
@@ -426,6 +433,11 @@ where
     /// Playlist `id` as its page's header shows it (its song count): one request.
     pub fn playlist_header(&self, id: &str) -> Result<yt::Playlist, Failure> {
         self.playlist_headers.get_or(&id.to_string(), || Ok(run(self.tube.playlist_header(&self.http, id))?))
+    }
+
+    /// The radio YouTube Music plays after `video`.
+    pub fn radio(&self, video: &str) -> Result<Vec<yt::Song>, Failure> {
+        Ok(run(self.tube.radio(&self.http, video))?)
     }
 
     pub fn song(&self, video: &str) -> Result<yt::Song, Failure> {
@@ -761,12 +773,20 @@ pub mod tests {
                 return page;
             }
             if request.url.contains("/v1/search") {
+                // A next page, from [`Fake::pages`] by its token
+                if let Some(page) = self.pages.lock().unwrap().get(&field("continuation")).filter(|_| !field("continuation").is_empty()) {
+                    return Some(page.clone());
+                }
                 let kind = match field("params").as_str() {
                     "" => "all",
                     "EgWKAQIIAWoKEAkQBRAKEAMQBA==" => "songs",
                     "EgWKAQIYAWoKEAkQBRAKEAMQBA==" => "albums",
                     _ => "artists",
                 };
+                // A search's page replaced in [`Fake::pages`] (`search songs`...)
+                if let Some(page) = self.pages.lock().unwrap().get(&format!("search {kind}")) {
+                    return Some(page.clone());
+                }
                 return Some(match self.searches {
                     Some(_) if kind == "albums" => b"{}".to_vec(),
                     Some(prefix) => fixture(&format!("{prefix}_{kind}")),

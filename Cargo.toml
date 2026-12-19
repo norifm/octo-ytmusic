@@ -3,7 +3,7 @@ name = "octo-ytmusic"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "YouTube Music behind the API of a SquidWTF Tidal instance, for octo-fiesta"
+description = "YouTube Music for octo-fiesta, behind its Bridge API or a Tidal hifi-api instance's"
 
 [dependencies]
 # The crate nori's YouTube Music plugin uses.
