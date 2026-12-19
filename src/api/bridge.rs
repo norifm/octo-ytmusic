@@ -307,7 +307,9 @@ where
     /// A page of a search: the request opening it as fast as the hifi-api routes answer it (one page of
     /// YouTube's of each kind, asked side by side), a later one going on from what was served with
     /// YouTube's next pages, read only then. octo-fiesta's list of providers asks each from the start for
-    /// as many as its page reaches, so a later request at offset 0 reads on too.
+    /// as many as its page reaches, so a later request at offset 0 reads on too. A page is short only
+    /// when YouTube has no more: an opening request asking for more than YouTube's first page holds
+    /// reads on as well, which a client asking a page of YouTube's size never waits for.
     fn bridge_search(&self, search: &Search, host: &str) -> Result<serde_json::Value, Failure> {
         let kinds = [search.songs, search.albums, search.artists, search.playlists];
         if let Some(q) = search.query.strip_prefix(super::PREVIEW) {
@@ -325,6 +327,7 @@ where
             let found = if search.songs.count > 0 { self.youtube.search_songs(q, first, SONGS_WAIT) } else { first };
             p.add(found);
             p.first = true;
+            self.read_kinds(&mut p, search)?;
         } else {
             // Any later one asking past what is listed goes on: the whole search, then YouTube's next pages.
             let short = [
@@ -338,14 +341,7 @@ where
                 p.whole = true;
                 p.first = true;
             }
-            let songs: Paging<yt::Song> = (|p| &mut p.songs, |f| (f.songs.into_iter().filter(downloadable).collect(), f.more.songs), |s| &s.video_id);
-            let albums: Paging<yt::Album> = (|p| &mut p.albums, |f| (f.albums, f.more.albums), |a| &a.id);
-            if search.songs.count > 0 {
-                self.read_on(&mut p, search.songs, songs)?;
-            }
-            if search.albums.count > 0 {
-                self.read_on(&mut p, search.albums, albums)?;
-            }
+            self.read_kinds(&mut p, search)?;
         }
         let first_albums = search.albums.offset == 0;
         let mut v = self.bridge_results(search, p.songs.page(search.songs), &[], p.artists.page(search.artists), &[], host);
@@ -357,6 +353,19 @@ where
         let playlists = if search.playlists.offset == 0 { self.headed_playlists(page) } else { page.to_vec() };
         v["playlists"] = json!(playlists.iter().map(|pl| self.bridge_playlist(&self.playlist_ref(pl, None), None, host)).collect::<Vec<_>>());
         Ok(v)
+    }
+
+    /// Reads on the kinds with next pages (songs and albums) until the pages `search` asks are listed.
+    fn read_kinds(&self, p: &mut Paged, search: &Search) -> Result<(), Failure> {
+        let songs: Paging<yt::Song> = (|p| &mut p.songs, |f| (f.songs.into_iter().filter(downloadable).collect(), f.more.songs), |s| &s.video_id);
+        let albums: Paging<yt::Album> = (|p| &mut p.albums, |f| (f.albums, f.more.albums), |a| &a.id);
+        if search.songs.count > 0 {
+            self.read_on(p, search.songs, songs)?;
+        }
+        if search.albums.count > 0 {
+            self.read_on(p, search.albums, albums)?;
+        }
+        Ok(())
     }
 
     /// Reads YouTube's next pages of a kind until the page `want` is listed or YouTube has no more.
@@ -541,13 +550,13 @@ mod tests {
         assert_eq!(v["audio"]["contentType"], "audio/mp4");
     }
 
-    /// The first page is the hifi-api routes' search, one page of each kind: no next page is read, even
-    /// for a page asking more than it holds. A later request asking for more from the start reads on.
+    /// The first page is the hifi-api routes' search, one page of each kind: no next page is read for a
+    /// page within it. One asking for more than it holds reads on, as a short page is the last.
     #[test]
-    fn a_first_page_reads_no_next_page() {
+    fn a_first_page_reads_on_only_past_youtubes_first() {
         let api = paging_api("bridge-first");
-        let v = ok(&api, "/search", "q=daft%20punk&songs=100&albums=3&artists=2&playlists=1");
-        assert!(!v["songs"].as_array().unwrap().is_empty());
+        let v = ok(&api, "/search", "q=daft%20punk&songs=1&albums=3&artists=2&playlists=1");
+        assert_eq!(v["songs"].as_array().unwrap().len(), 1);
         assert_eq!(v["albums"].as_array().unwrap().len(), 3);
         assert_eq!(v["artists"].as_array().unwrap().len(), 2);
         assert_eq!(v["playlists"].as_array().unwrap().len(), 1);
@@ -558,9 +567,15 @@ mod tests {
         assert!(song["cover"].as_str().unwrap().starts_with("http://fixture:8090/images/"));
         assert_eq!(v["albums"][0]["title"], "Random Access Memories");
         assert!(v["artists"][0]["picture"].as_str().unwrap().ends_with("/750x750.jpg"));
-        let served = v["songs"].as_array().unwrap().len();
+        let first = api.youtube.search("daft punk").unwrap().songs.iter().filter(|s| downloadable(s)).count();
         let again = ok(&api, "/search", "q=daft%20punk&songs=100&albums=0&artists=0&playlists=0");
-        assert!(again["songs"].as_array().unwrap().len() > served);
+        assert!(again["songs"].as_array().unwrap().len() > first);
+        assert_eq!(continuations(&api), ["songs-2", "songs-3"]);
+
+        // A search opened asking for more than its first page holds reads on at once.
+        let api = paging_api("bridge-first-more");
+        let opened = ok(&api, "/search", "q=daft%20punk&songs=100&albums=0&artists=0&playlists=0");
+        assert!(opened["songs"].as_array().unwrap().len() > first);
         assert_eq!(continuations(&api), ["songs-2", "songs-3"]);
     }
 
