@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
 use std::io::{self, Read};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,8 @@ impl<E: std::fmt::Display> From<yt::Error<E>> for Failure {
 pub struct Audio {
     pub url: String,
     pub length: u64,
+    /// What it came from, for [`YouTube::other_audio`].
+    pub stream: yt::Stream,
 }
 
 /// The AAC in MP4 of a stream: 128 kbps (itag 140), else the richest one whose length YouTube gives.
@@ -96,7 +98,7 @@ pub struct Audio {
 pub fn aac(stream: &yt::Stream) -> Option<Audio> {
     let sized = || stream.formats.iter().filter(|f| f.mime.starts_with("audio/mp4") && f.length.is_some());
     let format = sized().find(|f| f.itag == 140).or_else(|| sized().max_by_key(|f| f.bit_rate))?;
-    Some(Audio { url: format.url.clone(), length: format.length? })
+    Some(Audio { url: format.url.clone(), length: format.length?, stream: stream.clone() })
 }
 
 /// Whether `s` has its length and, unless it is a video, its album.
@@ -214,6 +216,27 @@ struct Firsts {
     came: Condvar,
 }
 
+/// A song to resolve, on the player's thread: its id, the stream whose URL was refused, and who waits.
+type Asked = (String, Option<yt::Stream>, mpsc::Sender<Result<yt::Stream, Failure>>);
+
+/// Resolves songs in turn on a thread of its own, where YouTube's player script stays loaded: a visitor's
+/// audio, or the signed-in account's when YouTube refuses the visitor. Ends with the `YouTube` it asks for.
+fn play<H: yt::Http + Send + Sync + 'static>(youtube: Weak<YouTube<H>>, songs: mpsc::Receiver<Asked>)
+where
+    H::Error: std::fmt::Display,
+{
+    let mut player = yt::Premium::aac();
+    for (video, refused, answer) in songs {
+        let Some(youtube) = youtube.upgrade() else { return };
+        let (tube, http) = (&youtube.tube, &youtube.http);
+        let stream = match refused {
+            None => run(player.player(tube, http, &video)),
+            Some(refused) => run(player.fallback(tube, http, &video, refused)),
+        };
+        let _ = answer.send(stream.map_err(Failure::from));
+    }
+}
+
 pub struct YouTube<H> {
     pub(crate) http: H,
     pub(crate) tube: yt::InnerTube,
@@ -227,6 +250,7 @@ pub struct YouTube<H> {
     replay: Mutex<Option<Replay>>,
     pub(crate) playlist_headers: Kept<String, yt::Playlist>,
     owners: Kept<String, Option<yt::Artist>>,
+    player: Mutex<mpsc::Sender<Asked>>,
 }
 
 impl<H: yt::Http + Send + Sync + 'static> YouTube<H>
@@ -240,7 +264,12 @@ where
 
     pub fn with_client(http: H, tube: yt::InnerTube) -> Arc<Self> {
         let (searches, firsts) = (Kept::new(), Firsts::default());
-        Arc::new(YouTube { http, tube, searches, suggestions: Kept::new(), previews: Kept::new(), firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), owners: Kept::new() })
+        let (player, songs) = mpsc::channel();
+        let player = Mutex::new(player);
+        let youtube = Arc::new(YouTube { http, tube, searches, suggestions: Kept::new(), previews: Kept::new(), firsts, albums: Kept::new(), artists: Kept::new(), artist_headers: Kept::new(), replay: Mutex::default(), playlist_headers: Kept::new(), owners: Kept::new(), player });
+        let weak = Arc::downgrade(&youtube);
+        std::thread::spawn(move || play(weak, songs));
+        youtube
     }
 
     /// Everything `query` finds. Once the first requests answer, the first [`COUNTED`] albums and
@@ -446,7 +475,19 @@ where
 
     /// Where `video`'s AAC is, asked anew each time: its URL expires.
     pub fn audio(&self, video: &str) -> Result<Audio, Failure> {
-        let stream = run(self.tube.player(&self.http, video))?;
+        self.resolved(video, None)
+    }
+
+    /// `video`'s AAC again, after the URL of `refused` gave nothing.
+    pub fn other_audio(&self, video: &str, refused: yt::Stream) -> Result<Audio, Failure> {
+        self.resolved(video, Some(refused))
+    }
+
+    fn resolved(&self, video: &str, refused: Option<yt::Stream>) -> Result<Audio, Failure> {
+        let stopped = || Failure::Upstream("the player stopped".into());
+        let (answer, resolved) = mpsc::channel();
+        self.player.lock().unwrap().send((video.to_string(), refused, answer)).map_err(|_| stopped())?;
+        let stream = resolved.recv().map_err(|_| stopped())??;
         aac(&stream).ok_or_else(|| Failure::Refused(format!("no AAC audio for {video}")))
     }
 
@@ -858,6 +899,30 @@ pub mod tests {
         assert!(asked[0].url.contains("/music/get_queue?"));
     }
 
+    /// Audio of `length` bytes.
+    fn sized(length: u64) -> Audio {
+        let format = yt::Format { itag: 140, url: "https://example.org/a".into(), mime: "audio/mp4".into(), bit_rate: 128, length: Some(length) };
+        aac(&yt::Stream { format: format.clone(), formats: vec![format], expires_in: Duration::ZERO }).unwrap()
+    }
+
+    /// YouTube refuses a visitor some songs, and at times all: the signed-in account's AAC is taken then.
+    #[test]
+    fn a_song_refused_to_a_visitor_comes_through_the_account() {
+        let own = br#"{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[
+            {"itag":251,"url":"https://r.googlevideo.com/opus","mimeType":"audio/webm; codecs=\"opus\"","contentLength":"9"},
+            {"itag":140,"url":"https://r.googlevideo.com/aac","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","contentLength":"10"}]}}"#;
+        let bot = r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}"#;
+        for refused in [fixture("unplayable"), bot.into()] {
+            let yt = YouTube::new(Fake::new(vec![(200, refused), (200, own.to_vec())]));
+            yt.tube.set_visitor(Some("known".into()));
+            yt.tube.set_cookies(Some(yt::Cookies::parse("SAPISID=a; __Secure-1PSID=b; __Secure-3PSID=c; __Secure-3PAPISID=d; SID=e; LOGIN_INFO=f")));
+            let audio = yt.audio("x").unwrap();
+            assert_eq!((audio.url.as_str(), audio.length), ("https://r.googlevideo.com/aac", 10));
+            let signed: Vec<_> = yt.http.asked.lock().unwrap().iter().map(|r| r.headers.iter().any(|(n, _)| n == "Cookie")).collect();
+            assert_eq!(signed, [false, true]);
+        }
+    }
+
     #[test]
     fn audio_is_the_aac_beside_the_crate_s_pick() {
         let yt = YouTube::new(Fake::new(vec![(200, fixture("player"))]));
@@ -874,7 +939,7 @@ pub mod tests {
         let format = |itag, mime: &str, bit_rate, length| yt::Format { itag, url: format!("u{itag}"), mime: mime.into(), bit_rate, length };
         let stream = |formats: Vec<yt::Format>| yt::Stream { format: formats[0].clone(), formats, expires_in: Duration::ZERO };
         let picked = aac(&stream(vec![format(251, "audio/webm; codecs=\"opus\"", 160_000, Some(9)), format(139, "audio/mp4", 48_000, Some(3)), format(141, "audio/mp4", 256_000, None)]));
-        assert_eq!(picked, Some(Audio { url: "u139".into(), length: 3 }), "an AAC without a length cannot be ranged");
+        assert_eq!(picked.map(|a| (a.url, a.length)), Some(("u139".into(), 3)), "an AAC without a length cannot be ranged");
         assert_eq!(aac(&stream(vec![format(251, "audio/webm", 160_000, Some(9))])), None);
     }
 
@@ -904,7 +969,7 @@ pub mod tests {
         let length = yt::PART + 5;
         let first: Vec<u8> = (0..yt::PART).map(|i| i as u8).collect();
         let yt = YouTube::new(Fake::new(vec![(206, first.clone()), (206, vec![9; 5])]));
-        let audio = Audio { url: "https://example.org/a".into(), length };
+        let audio = sized(length);
         let mut all = Vec::new();
         yt.remember(1, audio.length, yt.parts(audio)).read_to_end(&mut all).unwrap();
         assert_eq!(all.len() as u64, length);
@@ -933,7 +998,7 @@ pub mod tests {
     #[test]
     fn a_short_part_is_an_error() {
         let yt = YouTube::new(Fake::new(vec![(206, vec![0; 3])]));
-        let audio = Audio { url: "https://example.org/a".into(), length: 10 };
+        let audio = sized(10);
         assert!(yt.remember(1, audio.length, yt.parts(audio)).read_to_end(&mut Vec::new()).is_err());
         assert!(yt.replay(1).is_none());
     }

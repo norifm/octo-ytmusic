@@ -1,7 +1,7 @@
 //! The YouTube account the bridge browses as, the way nori's YouTube Music plugin keeps one: a browser
 //! session's cookies, taken from the sign-in browser (browser.rs) or pasted, kept in a file, rotated as a browser rotates them, and
-//! given up only when YouTube refuses them. Playback stays a visitor's (innertube-music's player
-//! clients never sign in).
+//! given up only when YouTube refuses them. A song is played as a visitor, and as the account
+//! when YouTube refuses the visitor.
 
 use std::fs;
 use std::io::ErrorKind;

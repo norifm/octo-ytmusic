@@ -119,8 +119,9 @@ does. Search for:
 - **`ytmusic:home`**: your own Home instead of everyone's.
 - **`ytmusic:library`**: your liked songs, saved albums and playlists, and the artists you follow.
 
-Your private playlists open too. Downloads stay signed out, so a song plays from the same
-source either way.
+Your private playlists open too. Songs are fetched signed out. When YouTube refuses one that way
+("Sign in to confirm you're not a bot", or a video it calls not available), it comes through your
+account, in the same AAC.
 
 Open the account page, `http://<server>:8091`, and choose **Sign in with Google**. A Firefox
 running in the container appears on the page. Sign in there as you would on YouTube Music. Once
@@ -262,8 +263,7 @@ Artist pictures also work. Covers for songs outside the library stay blank while
 ## What it does not do
 
 - Genres: YouTube Music gives none.
-- Age-restricted videos: YouTube refuses them to a visitor (403), and downloads are a visitor's
-  even when the bridge is signed in.
+- Age-restricted videos while signed out: YouTube refuses them to a visitor (403).
 - Live streams: they never end, so they are left out of every listing.
 - Track numbers for a song found by a search: 0, unless octo-fiesta read its album page first (it
   does before a download).

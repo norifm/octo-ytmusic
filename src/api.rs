@@ -524,9 +524,20 @@ where
         let (length, rest, first, cover) = std::thread::scope(|scope| {
             let picture = thumbnail.as_deref().map(|t| scope.spawn(move || self.image(t, covers::LARGE)));
             let audio = self.youtube.audio(&video)?;
-            let length = audio.length;
+            let (length, stream) = (audio.length, audio.stream.clone());
             let mut rest = self.youtube.parts(audio);
-            let first = crate::mp4::movie_header(&mut rest, length).map_err(|e| Failure::Upstream(e.to_string()))?;
+            let (length, rest, first) = match crate::mp4::movie_header(&mut rest, length) {
+                Ok(first) => (length, rest, first),
+                // YouTube may refuse a URL it gave (its player changed): resolved once more.
+                Err(e) => {
+                    eprintln!("{video}: {e}, asked for again");
+                    let audio = self.youtube.other_audio(&video, stream)?;
+                    let length = audio.length;
+                    let mut rest = self.youtube.parts(audio);
+                    let first = crate::mp4::movie_header(&mut rest, length).map_err(|e| Failure::Upstream(e.to_string()))?;
+                    (length, rest, first)
+                }
+            };
             let cover = picture.and_then(|job| job.join().ok().flatten());
             Ok::<_, Failure>((length, rest, first, cover))
         })?;
@@ -1094,6 +1105,21 @@ mod tests {
         body.read_exact(&mut first).unwrap();
         assert!(first.iter().all(|&b| b == 7));
         assert_eq!(api.youtube.http.asked.lock().unwrap().len(), 2);
+    }
+
+    /// YouTube refuses a URL it gave: the song is resolved once more.
+    #[test]
+    fn a_refused_url_is_resolved_again() {
+        let api = api("refused", vec![(200, fixture("player")), (403, Vec::new()), (200, fixture("player")), (206, vec![7; 64 * 1024])]);
+        let n = api.ids.number(Kind::Song, "x");
+        let base = "https://lh3.googleusercontent.com/cover";
+        api.thumbnails.lock().unwrap().insert(n, base.into());
+        api.covers.keep(&covers::url(base, covers::LARGE), vec![0xff, 0xd8, 0xff]);
+        let Answer::Audio { mut body, .. } = api.answer(&format!("/audio/{n}"), "", "fixture:8090") else { panic!("no audio") };
+        let mut start = [0; 16];
+        body.read_exact(&mut start).unwrap();
+        assert_eq!(start, [7; 16]);
+        assert_eq!(api.youtube.http.asked.lock().unwrap().len(), 4);
     }
 
     #[test]
