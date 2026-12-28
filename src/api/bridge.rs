@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn a_first_page_reads_on_only_past_youtubes_first() {
         let api = paging_api("bridge-first");
-        let v = ok(&api, "/search", "q=daft%20punk&songs=1&albums=3&artists=2&playlists=1");
+        let v = ok(&api, "/search", "q=daft&songs=1&albums=3&artists=2&playlists=1");
         assert_eq!(v["songs"].as_array().unwrap().len(), 1);
         assert_eq!(v["albums"].as_array().unwrap().len(), 3);
         assert_eq!(v["artists"].as_array().unwrap().len(), 2);
@@ -567,14 +567,14 @@ mod tests {
         assert!(song["cover"].as_str().unwrap().starts_with("http://fixture:8090/images/"));
         assert_eq!(v["albums"][0]["title"], "Random Access Memories");
         assert!(v["artists"][0]["picture"].as_str().unwrap().ends_with("/750x750.jpg"));
-        let first = api.youtube.search("daft punk").unwrap().songs.iter().filter(|s| downloadable(s)).count();
-        let again = ok(&api, "/search", "q=daft%20punk&songs=100&albums=0&artists=0&playlists=0");
+        let first = api.youtube.search("daft").unwrap().songs.iter().filter(|s| downloadable(s)).count();
+        let again = ok(&api, "/search", "q=daft&songs=100&albums=0&artists=0&playlists=0");
         assert!(again["songs"].as_array().unwrap().len() > first);
         assert_eq!(continuations(&api), ["songs-2", "songs-3"]);
 
         // A search opened asking for more than its first page holds reads on at once.
         let api = paging_api("bridge-first-more");
-        let opened = ok(&api, "/search", "q=daft%20punk&songs=100&albums=0&artists=0&playlists=0");
+        let opened = ok(&api, "/search", "q=daft&songs=100&albums=0&artists=0&playlists=0");
         assert!(opened["songs"].as_array().unwrap().len() > first);
         assert_eq!(continuations(&api), ["songs-2", "songs-3"]);
     }
@@ -588,7 +588,7 @@ mod tests {
         let size = |kind: &str| if kind == "songs" { 5 } else { 3 };
         let page = |kind: &str, offset: usize| {
             let others = ["songs", "albums", "artists", "playlists"].iter().filter(|k| **k != kind).map(|k| format!("&{k}=0")).collect::<String>();
-            ids(&ok(&api, "/search", &format!("q=Daft+Punk&{kind}={}&{}Offset={offset}{others}", size(kind), &kind[..kind.len() - 1]))[kind])
+            ids(&ok(&api, "/search", &format!("q=Daft&{kind}={}&{}Offset={offset}{others}", size(kind), &kind[..kind.len() - 1]))[kind])
         };
         let all = |kind: &str| {
             let mut listed = Vec::new();
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(continuations(&api), ["songs-2", "songs-3"], "each next page once, none past the last");
         assert!(page("songs", 500).is_empty());
 
-        let first = api.youtube.search("daft punk").unwrap().albums.len();
+        let first = api.youtube.search("daft").unwrap().albums.len();
         let albums = all("albums");
         assert!(albums.len() > first, "the albums' next page read: {} of {first}", albums.len());
         assert_eq!(continuations(&api), ["songs-2", "songs-3", "albums-2"]);

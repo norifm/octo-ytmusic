@@ -790,7 +790,7 @@ mod tests {
     #[test]
     fn a_video_is_its_own_release_with_its_thumbnail_as_cover() {
         let api = routed_api("video-release", Vec::new());
-        let found = ok(&api, "/search/", "s=daft%20punk");
+        let found = ok(&api, "/search/", "s=daft%20punk%20fresh");
         let items = found["data"]["items"].as_array().unwrap();
         let video = items.iter().find(|t| t["title"] == "Daft Punk — Fresh (Extended)").unwrap();
         let album = &video["album"];
@@ -899,7 +899,7 @@ mod tests {
         assert_eq!(api.youtube.http.searches(), 0, "previews ask for suggestions only");
         let songs = ok(&api, "/search/", "s=pink+flo");
         assert!(!songs["data"]["items"].as_array().unwrap().is_empty());
-        assert_eq!(api.youtube.http.searches(), 4);
+        assert_eq!(api.youtube.http.searches_for("pink flo"), 4);
         let asked = api.youtube.http.asked.lock().unwrap();
         assert_eq!(asked.iter().filter(|r| r.url.contains("get_search_suggestions")).count(), 1);
         assert!(asked.iter().all(|r| !r.body.as_deref().unwrap_or_default().contains("nori-preview")));
@@ -968,10 +968,10 @@ mod tests {
         let mut api = routed_api("search-deezer", Vec::new());
         // Deezer that never answers: each lookup is one request, and its None is kept.
         api.deezer = Some(Arc::new(Deezer::new(Fake::new(Vec::new()))));
-        let items = ok(&api, "/search/", "al=daft%20punk")["data"]["albums"]["items"].clone();
+        let items = ok(&api, "/search/", "al=daft")["data"]["albums"]["items"].clone();
         let asked = || api.deezer.as_ref().unwrap().http.asked.lock().unwrap().len();
         assert_eq!(asked(), 0, "not while the search is answered");
-        api.after("/search/", "al=daft%20punk");
+        api.after("/search/", "al=daft");
         assert_eq!(asked(), 1);
         for i in 0..2 {
             let item = &items[i];

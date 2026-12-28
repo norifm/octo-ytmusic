@@ -7,7 +7,7 @@ description = "YouTube Music for octo-fiesta, behind its Bridge API or a Tidal h
 
 [dependencies]
 # The crate nori's YouTube Music plugin uses.
-innertube-music = { git = "https://github.com/filipton/innertube-music", rev = "1e65d53e29c9acbf48e44402499596106b3d1f88", features = ["premium"] }
+innertube-music = { git = "https://github.com/filipton/innertube-music", rev = "ced3ab75aa66fa855424354fb6a335840c05b2cc", features = ["premium"] }
 base64 = "0.23"
 # A video's 16:9 still cropped to a square cover.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
@@ -23,4 +23,4 @@ sha1_smol = "1"
 rcgen = { version = "0.14.12", features = ["x509-parser"] }
 
 [dev-dependencies]
-innertube-music = { git = "https://github.com/filipton/innertube-music", rev = "1e65d53e29c9acbf48e44402499596106b3d1f88", features = ["fixtures"] }
+innertube-music = { git = "https://github.com/filipton/innertube-music", rev = "ced3ab75aa66fa855424354fb6a335840c05b2cc", features = ["fixtures"] }

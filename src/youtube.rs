@@ -805,6 +805,13 @@ pub mod tests {
             self.asked.lock().unwrap().iter().filter(|r| r.url.contains("/v1/search")).count()
         }
 
+        /// How many searches were asked for `query` itself: its fixtures answer another, so the crate also
+        /// looks for it in other words.
+        pub fn searches_for(&self, query: &str) -> usize {
+            let named = |r: &&yt::Request| r.body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()).is_some_and(|b| b["query"] == query);
+            self.asked.lock().unwrap().iter().filter(|r| r.url.contains("/v1/search")).filter(named).count()
+        }
+
         /// The answer a routed request gets, by its fixture's name or from [`Fake::pages`].
         fn route(&self, request: &yt::Request) -> Option<Vec<u8>> {
             let body: serde_json::Value = serde_json::from_str(request.body.as_deref()?).ok()?;
@@ -1113,7 +1120,7 @@ pub mod tests {
             assert_eq!(yt.preview("pink flo").artists[0].name, "PINK FLOYD");
             let found = yt.search("pink floyd").unwrap();
             assert!(!found.songs.is_empty());
-            assert_eq!(yt.http.searches(), 4, "the completion is the full search");
+            assert_eq!(yt.http.searches_for("pink floyd"), 4, "the completion is the full search");
             assert_eq!(yt.http.asked.lock().unwrap().iter().filter(|r| r.url.contains("get_search_suggestions")).count(), 1);
         }
     }
@@ -1130,12 +1137,12 @@ pub mod tests {
         let yt = YouTube::new(Fake::routed(Vec::new()));
         yt.guess("pink flo");
         assert!(yt.searches.ready(&key("Pink  Floyd")).is_some(), "found at once, whatever its case and spacing");
-        assert_eq!(yt.http.searches(), 4);
+        assert_eq!(yt.http.searches_for("pink floyd"), 4);
         assert!(!yt.http.asked.lock().unwrap().iter().any(|r| r.url.contains("/v1/browse")), "its albums and playlists not opened");
         let sent = yt.http.asked.lock().unwrap().len();
         yt.guess("pink floyd");
         assert_eq!(yt.http.asked.lock().unwrap().len(), sent, "a kept search needs no suggestion");
-        assert_eq!(yt.http.searches(), 4, "a suggestion already typed is not searched again");
+        assert_eq!(yt.http.searches_for("pink floyd"), 4, "a suggestion already typed is not searched again");
     }
 
     #[test]
